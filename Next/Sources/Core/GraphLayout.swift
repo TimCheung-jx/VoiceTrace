@@ -1,86 +1,140 @@
+import CoreText
 import Foundation
 
-struct VTPlacement: Equatable {
-  var id: String
-  var x: Double
-  var y: Double
-  var width = 300.0
-  var height = 172.0
+struct VTPlacement: Identifiable {
+  let id: String
+  let x, y, width, height: Double
+  let column: Bool
+  let parent: String?
+  let tint: Int
+  let lines: [String]
+  var relations = ""
+  var hex: String { String(format: "#%06X", tint) }
+
+  func caption(_ node: VTNode, _ document: VTDocument) -> String {
+    let by = node.speakerID.map { document.speaker($0) } ?? ""
+    let time = document.sources(node.sourceIDs).first.map { document.timeLabel($0) } ?? ""
+    return [relations.isEmpty ? node.kind.label : relations, by, time]
+      .filter { !$0.isEmpty }.joined(separator: "   ·   ")
+  }
 }
+
 struct VTLayout {
   var items: [VTPlacement]
   var width: Double
   var height: Double
-  static func make(_ graph: VTGraph, collapsed: Set<String> = []) -> Self {
-    let incoming = Set(graph.edges.map { $0.to })
-    var roots = graph.nodes.filter { !incoming.contains($0.id) }.map { $0.id }
-    if roots.isEmpty { roots = graph.nodes.prefix(1).map { $0.id } }
+
+  static func make(_ graph: VTGraph, collapsed: Set<String> = [], width: Double = 800) -> Self {
+    let colors = [0x896500, 0x2164CC, 0x087A55, 0x794DAF, 0xB74935]
+    let incoming = Dictionary(grouping: graph.edges, by: \.to)
+    let outgoing = Dictionary(grouping: graph.edges, by: \.from)
+    let nodes = Dictionary(graph.nodes.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+    let roots = graph.nodes.filter { incoming[$0.id] == nil }
     var placed: [VTPlacement] = []
     var seen = Set<String>()
-    var cursor = 60.0
-    func visit(_ id: String, _ depth: Int) -> Double {
-      if seen.contains(id) { return placed.first { $0.id == id }?.y ?? cursor }
-      seen.insert(id)
-      let children =
-        collapsed.contains(id)
-        ? [] : graph.edges.filter { $0.from == id }.map { $0.to }.filter { !seen.contains($0) }
-      let start = cursor
-      var positions: [Double] = []
-      for child in children { positions.append(visit(child, depth + 1)) }
-      let y: Double
-      if positions.isEmpty {
-        y = cursor
-        cursor += 216
-      } else {
-        y = (positions.first! + positions.last!) / 2
+    var cursor = 25.0
+    let font = CTFontCreateWithName("PingFangSC-Semibold" as CFString, 15, nil)
+    func place(_ node: VTNode, parent: String?, x: Double, maxWidth: Double, tint: Int,
+      fullWidth: Bool, column: Bool = false) -> VTPlacement
+    {
+      let text = node.kind == .topic ? node.title : node.title + "：" + node.detail
+      let string = NSAttributedString(string: text, attributes: [
+        NSAttributedString.Key(kCTFontAttributeName as String): font
+      ])
+      let typesetter = CTTypesetterCreateWithAttributedString(string)
+      let available = max(100, maxWidth - 48)
+      var offset = 0
+      var lines: [String] = []
+      var longest = 0.0
+      while offset < string.length {
+        let length = CTTypesetterSuggestLineBreak(typesetter, offset, available)
+        guard length > 0 else { break }
+        let range = CFRange(location: offset, length: length)
+        let line = CTTypesetterCreateLine(typesetter, range)
+        longest = max(longest, CTLineGetTypographicBounds(line, nil, nil, nil))
+        lines.append((text as NSString).substring(with: NSRange(location: offset, length: length))
+          .trimmingCharacters(in: .newlines))
+        offset += length
       }
-      placed.append(VTPlacement(id: id, x: 60 + Double(depth) * 380, y: max(start, y)))
-      return y
+      let topic = node.kind == .topic
+      let w = fullWidth ? maxWidth : min(maxWidth, max(topic ? 100 : 250, ceil(longest) + 48))
+      let h = Double(lines.count * 23 + (topic ? 17 : 45))
+      return VTPlacement(id: node.id, x: x, y: cursor, width: w, height: h,
+        column: column, parent: parent, tint: tint, lines: lines)
     }
-    for root in roots {
-      _ = visit(root, 0)
-      cursor += 40
+    func visit(_ node: VTNode, parent: String?, depth: Int, tint: Int) {
+      guard seen.insert(node.id).inserted else { return }
+      let x = 26.0 + 36 * Double(min(depth, 6))
+      let room = width - x - 26
+      let children = collapsed.contains(node.id) ? [] : (outgoing[node.id] ?? []).compactMap { nodes[$0.to] }
+      // 两个独立的末级要点可并排对照。侧栏打开后空间不足时恢复纵排。
+      let pair = node.kind != .topic && room >= 550 && children.count == 2
+        && children.allSatisfy { outgoing[$0.id] == nil && incoming[$0.id]?.count == 1 }
+      let item = place(node, parent: parent, x: x, maxWidth: room, tint: tint, fullWidth: pair)
+      placed.append(item)
+      cursor += item.height + 14
+      if pair {
+        let half = (room - 12) / 2
+        let columns = children.enumerated().map { i, child in
+          seen.insert(child.id)
+          return place(child, parent: node.id, x: x + Double(i) * (half + 12),
+            maxWidth: half, tint: tint, fullWidth: true, column: true)
+        }
+        placed += columns
+        cursor += (columns.map(\.height).max() ?? 0) + 14
+      } else {
+        for child in children { visit(child, parent: node.id, depth: depth + 1, tint: tint) }
+      }
     }
-    return Self(
-      items: placed, width: (placed.map { $0.x + $0.width }.max() ?? 600) + 60,
-      height: (placed.map { $0.y + $0.height }.max() ?? 300) + 60)
+    for (i, root) in roots.enumerated() {
+      visit(root, parent: nil, depth: 0, tint: colors[i % colors.count])
+      cursor += 18
+    }
+    // 共享节点只放一次，其他可见父节点以文字标明，避免连线穿过正文。
+    for i in placed.indices {
+      let p = placed[i]
+      placed[i].relations = (incoming[p.id] ?? []).compactMap { edge -> String? in
+        guard seen.contains(edge.from), !collapsed.contains(edge.from) else { return nil }
+        if edge.from == p.parent { return edge.relation }
+        return (nodes[edge.from]?.title ?? "") + " · " + edge.relation
+      }.joined(separator: "  /  ")
+    }
+    return Self(items: placed, width: width, height: cursor)
   }
+
   func svg(_ document: VTDocument) -> String {
     func escape(_ text: String) -> String {
       text.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
         .replacingOccurrences(of: ">", with: "&gt;").replacingOccurrences(of: "\"", with: "&quot;")
     }
-    var body =
-      "<defs><marker id='arrow' viewBox='0 0 10 10' refX='9' refY='5' markerWidth='6' markerHeight='6' orient='auto-start-reverse'><path d='M 0 0 L 10 5 L 0 10 z' fill='#98A2B3'/></marker></defs><rect width='100%' height='100%' fill='#F7F8FA'/>"
-    for e in document.analysis.graph.edges {
-      guard let a = items.first(where: { $0.id == e.from }),
-        let b = items.first(where: { $0.id == e.to })
-      else { continue }
-      let x = a.x + a.width
-      let y = a.y + a.height / 2
-      let x2 = b.x
-      let y2 = b.y + b.height / 2
-      body +=
-        "<path d='M \(x) \(y) C \(x+40) \(y), \(x2-40) \(y2), \(x2) \(y2)' fill='none' stroke='#98A2B3' stroke-width='2' marker-end='url(#arrow)'/>"
-      body +=
-        "<text x='\((x+x2)/2)' y='\((y+y2)/2-8)' text-anchor='middle' fill='#667085' font-size='10'>\(escape(e.relation))</text>"
+    var body = "<rect width='100%' height='100%' fill='white'/>"
+    for p in items {
+      guard let parent = items.first(where: { $0.id == p.parent }) else { continue }
+      if p.column {
+        body += "<path d='M \(p.x + 18) \(parent.y + parent.height) V \(p.y)' stroke='\(p.hex)' stroke-opacity='.55'/>"
+        continue
+      }
+      let x = p.x - 18, y = p.y + p.height / 2
+      body += "<path d='M \(x) \(parent.y + parent.height) V \(y - 8) q 0 8 8 8 H \(p.x)' fill='none' stroke='\(p.hex)' stroke-opacity='.55'/>"
     }
     for p in items {
-      guard let n = document.analysis.graph.nodes.first(where: { $0.id == p.id }) else { continue }
-      body +=
-        "<g><title>\(escape(n.detail))</title><rect x='\(p.x)' y='\(p.y)' width='300' height='172' rx='12' fill='white' stroke='#D0D5DD'/><text x='\(p.x+18)' y='\(p.y+28)' fill='#4F46E5' font-size='12'>\(n.kind.label) · \(escape(n.kind == .topic ? "讨论议题":document.speaker(n.speakerID)))</text>"
-      let text = n.title + "｜" + n.detail
-      let chars = Array(text)
-      for i in 0..<min(4, (chars.count + 17) / 18) {
-        let line = String(chars[i * 18..<min(chars.count, (i + 1) * 18)])
-        body +=
-          "<text x='\(p.x+18)' y='\(p.y+55+Double(i)*23)' fill='#20242B' font-size='14'>\(escape(line))</text>"
+      guard let node = document.analysis.graph.nodes.first(where: { $0.id == p.id }) else { continue }
+      let topic = node.kind == .topic
+      body += "<g><title>\(escape(node.detail))</title><rect x='\(p.x)' y='\(p.y)' width='\(p.width)' height='\(p.height)' rx='\(topic ? 20 : 15)' fill='\(p.hex)' fill-opacity='.07'/>"
+      var bold = node.title.count
+      for (i, line) in p.lines.enumerated() {
+        let first = String(line.prefix(bold))
+        bold -= first.count
+        let rest = String(line.dropFirst(first.count))
+        let y = p.y + (topic ? 25 : 28) + Double(i * 23)
+        body += "<text x='\(p.x + 16)' y='\(y)' font-size='15' fill='\(topic ? p.hex : "#20242B")'><tspan font-weight='600'>\(escape(first))</tspan>\(escape(rest))</text>"
       }
-      body +=
-        "<text x='\(p.x+18)' y='\(p.y+154)' fill='#667085' font-size='12'>\(document.sources(n.sourceIDs).map{document.timeLabel($0)}.joined(separator:" · "))</text></g>"
+      if !topic {
+        let caption = escape(p.caption(node, document))
+        body += "<text x='\(p.x + 16)' y='\(p.y + p.height - 13)' fill='\(p.hex)' font-size='11'>\(caption)</text>"
+      }
+      body += "</g>"
     }
-    return
-      "<svg xmlns='http://www.w3.org/2000/svg' width='\(Int(width))' height='\(Int(height))' viewBox='0 0 \(width) \(height)' font-family='PingFang SC, sans-serif'>"
-      + body + "</svg>"
+    return "<svg xmlns='http://www.w3.org/2000/svg' width='\(Int(width))' height='\(Int(height))' viewBox='0 0 \(width) \(height)' font-family='PingFang SC, sans-serif'>" + body + "</svg>"
   }
 }

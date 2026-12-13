@@ -8,7 +8,7 @@ import SwiftUI
       separator: "-")
     return String(safe.prefix(100)) + "." + ext
   }
-  static func formatted(title: String, text: String) -> NSAttributedString {
+  static func formatted(title: String, text: String, headingColor: NSColor = .black) -> NSAttributedString {
     let result = NSMutableAttributedString(string: "")
     func append(_ line: String, size: CGFloat, bold: Bool = false, before: CGFloat = 0) {
       let style = NSMutableParagraphStyle()
@@ -20,7 +20,7 @@ import SwiftUI
           string: line + "\n",
           attributes: [
             .font: NSFont.systemFont(ofSize: size, weight: bold ? .semibold : .regular),
-            .paragraphStyle: style, .foregroundColor: NSColor.black,
+            .paragraphStyle: style, .foregroundColor: bold ? headingColor : NSColor.black,
           ]))
     }
     append(title, size: 20, bold: true)
@@ -37,8 +37,8 @@ import SwiftUI
     }
     return result
   }
-  static func pdf(title: String, text: String) -> Data {
-    let content = formatted(title: title, text: text)
+  static func pdf(title: String, text: String, headingColor: NSColor = .black) -> Data {
+    let content = formatted(title: title, text: text, headingColor: headingColor)
     let data = NSMutableData()
     var box = CGRect(x: 0, y: 0, width: 595, height: 842)
     guard let consumer = CGDataConsumer(data: data as CFMutableData),
@@ -77,11 +77,11 @@ import SwiftUI
       if panel.runModal() == .OK, let url = panel.url { try data.write(to: url) }
     } catch { NSAlert(error: error).runModal() }
   }
-  static func exportPDF(title: String, text: String) {
+  static func exportPDF(title: String, text: String, minutes: VTDocument? = nil) {
     let panel = NSSavePanel()
     panel.nameFieldStringValue = filename(title, ext: "pdf")
     if panel.runModal() == .OK, let url = panel.url {
-      do { try pdf(title: title, text: text).write(to: url) } catch {
+      do { try (minutes.map { minutesPDF($0) } ?? pdf(title: title, text: text)).write(to: url) } catch {
         NSAlert(error: error).runModal()
       }
     }
@@ -109,8 +109,11 @@ import SwiftUI
       "VoiceTraceShare-" + UUID().uuidString)
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     let url = dir.appendingPathComponent(graph ? "观点图.png" : title + ".pdf")
-    try (graph ? graphPNG(doc) : pdf(title: doc.title + " · " + title, text: text)).write(
-      to: url, options: .atomic)
+    let data: Data
+    if graph { data = try graphPNG(doc) }
+    else if title == "会议纪要" { data = minutesPDF(doc) }
+    else { data = pdf(title: doc.title + " · " + title, text: text) }
+    try data.write(to: url, options: .atomic)
     return url
   }
   static func graphPNG(_ doc: VTDocument) throws -> Data {
@@ -118,84 +121,11 @@ import SwiftUI
     guard !layout.items.isEmpty, layout.width * layout.height <= 40_000_000, layout.width < 18000,
       layout.height < 18000
     else { throw VTError.message("图形为空或过大，请使用SVG导出") }
-    guard
-      let bitmap = NSBitmapImageRep(
-        bitmapDataPlanes: nil, pixelsWide: Int(layout.width), pixelsHigh: Int(layout.height),
-        bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-        colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
-      let context = NSGraphicsContext(bitmapImageRep: bitmap)
-    else { throw VTError.message("无法生成图形图片") }
-    NSGraphicsContext.saveGraphicsState()
-    NSGraphicsContext.current = context
-    defer { NSGraphicsContext.restoreGraphicsState() }
-    NSColor(calibratedWhite: 0.97, alpha: 1).setFill()
-    NSBezierPath(rect: NSRect(x: 0, y: 0, width: layout.width, height: layout.height)).fill()
-    for e in doc.analysis.graph.edges {
-      guard let a = layout.items.first(where: { $0.id == e.from }),
-        let b = layout.items.first(where: { $0.id == e.to })
-      else { continue }
-      let x = a.x + a.width
-      let y = layout.height - a.y - a.height / 2
-      let x2 = b.x
-      let y2 = layout.height - b.y - b.height / 2
-      let path = NSBezierPath()
-      path.lineWidth = 2
-      path.move(to: NSPoint(x: x, y: y))
-      path.curve(
-        to: NSPoint(x: x2, y: y2), controlPoint1: NSPoint(x: x + 45, y: y),
-        controlPoint2: NSPoint(x: x2 - 45, y: y2))
-      NSColor.systemGray.setStroke()
-      path.stroke()
-      let arrow = NSBezierPath()
-      arrow.move(to: NSPoint(x: x2, y: y2))
-      arrow.line(to: NSPoint(x: x2 - 7, y: y2 - 4))
-      arrow.line(to: NSPoint(x: x2 - 7, y: y2 + 4))
-      arrow.close()
-      NSColor.systemGray.setFill()
-      arrow.fill()
-      NSAttributedString(
-        string: e.relation,
-        attributes: [.font: NSFont.systemFont(ofSize: 10), .foregroundColor: NSColor.darkGray]
-      ).draw(in: NSRect(x: (x + x2) / 2 - 38, y: (y + y2) / 2 + 6, width: 78, height: 16))
-    }
-    for p in layout.items {
-      guard let n = doc.analysis.graph.nodes.first(where: { $0.id == p.id }) else { continue }
-      let rect = NSRect(x: p.x, y: layout.height - p.y - p.height, width: p.width, height: p.height)
-      NSColor.white.setFill()
-      NSBezierPath(roundedRect: rect, xRadius: 11, yRadius: 11).fill()
-      NSColor.lightGray.setStroke()
-      NSBezierPath(roundedRect: rect, xRadius: 11, yRadius: 11).stroke()
-      let style = NSMutableParagraphStyle()
-      style.lineBreakMode = .byWordWrapping
-      let label = NSAttributedString(
-        string: n.kind.label + " · " + (n.kind == .topic ? "讨论议题" : doc.speaker(n.speakerID)),
-        attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.systemIndigo])
-      label.draw(in: NSRect(x: p.x + 17, y: rect.maxY - 31, width: 266, height: 18))
-      NSAttributedString(
-        string: n.title,
-        attributes: [
-          .font: NSFont.systemFont(ofSize: 16, weight: .semibold), .foregroundColor: NSColor.black,
-          .paragraphStyle: style,
-        ]
-      ).draw(in: NSRect(x: p.x + 17, y: rect.maxY - 77, width: 266, height: 40))
-      NSAttributedString(
-        string: n.detail,
-        attributes: [
-          .font: NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor.darkGray,
-          .paragraphStyle: style,
-        ]
-      ).draw(
-        with: NSRect(x: p.x + 17, y: rect.maxY - 132, width: 266, height: 46),
-        options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
-      NSAttributedString(
-        string: doc.sources(n.sourceIDs).map { doc.timeLabel($0) }.joined(separator: " · "),
-        attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.gray]
-      ).draw(in: NSRect(x: p.x + 17, y: rect.minY + 13, width: 266, height: 18))
-    }
-    context.flushGraphics()
-    guard let data = bitmap.representation(using: .png, properties: [:]) else {
-      throw VTError.message("图片编码失败")
-    }
+    let renderer = ImageRenderer(content: VTBranchMap(layout: layout, document: doc))
+    renderer.scale = min(2, sqrt(40_000_000 / (layout.width * layout.height)), 18000 / layout.height)
+    guard let image = renderer.cgImage,
+      let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
+    else { throw VTError.message("图片编码失败") }
     return data
   }
   static func exportGraph(_ doc: VTDocument) {

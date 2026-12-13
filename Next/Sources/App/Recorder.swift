@@ -54,7 +54,12 @@ final class VTSystemCapture: VTLocalCapture, @unchecked Sendable {
   func resume()
   func send(_ message: URLSessionWebSocketTask.Message) async throws
   func receive() async throws -> URLSessionWebSocketTask.Message
+  func ping(_ done: @escaping @Sendable (Bool) -> Void)
   func close()
+}
+extension VTSpeechSocket {
+  // 测试连接默认不发送网络心跳；真实连接会覆盖此实现。
+  @MainActor func ping(_ done: @escaping @Sendable (Bool) -> Void) { done(true) }
 }
 @MainActor final class VTURLSpeechSocket: VTSpeechSocket {
   let task: URLSessionWebSocketTask
@@ -64,6 +69,10 @@ final class VTSystemCapture: VTLocalCapture, @unchecked Sendable {
     try await task.send(message)
   }
   func receive() async throws -> URLSessionWebSocketTask.Message { try await task.receive() }
+  func ping(_ done: @escaping @Sendable (Bool) -> Void) {
+    let socket = task
+    socket.sendPing { error in done(error == nil) }
+  }
   func close() { task.cancel(with: .normalClosure, reason: nil) }
 }
 
@@ -80,6 +89,7 @@ final class VTSystemCapture: VTLocalCapture, @unchecked Sendable {
   private(set) var state: State = .idle
   private(set) var health = VTRecognitionHealth()
   private var audio: VTLocalCapture?
+  private var keyProvider: (() async -> String)?
   private var credentialsTask: Task<Void, Never>?
   private var bufferedStart: (AsyncStream<Data>, String, Double)?
   private(set) var trace = VTStartupTrace()
@@ -91,6 +101,7 @@ final class VTSystemCapture: VTLocalCapture, @unchecked Sendable {
   private var receiveTask: Task<Void, Never>?
   private var sendTask: Task<Void, Never>?
   private var watchdog: Task<Void, Never>?
+  private var pingTask: Task<Void, Never>?
   private var retryTask: Task<Void, Never>?
   private let relay = VTPCMRelay()
   private(set) var sessionID = ""
@@ -102,6 +113,8 @@ final class VTSystemCapture: VTLocalCapture, @unchecked Sendable {
   private var key = ""
   private var latestPartial = ""
   private var retryCount = 0
+  // 自适应本底噪声：安静房间用更低阈值，嘈杂环境不因底噪误判为持续说话。
+  private var noiseFloor: Float = -1
   private let permission: () async -> Bool
   private let makeCapture: () -> VTLocalCapture
   private let makeSocket: @MainActor (URLRequest) -> VTSpeechSocket
@@ -148,6 +161,9 @@ final class VTSystemCapture: VTLocalCapture, @unchecked Sendable {
     self.profile = profile
     self.key = ""
     retryCount = 0
+    health = VTRecognitionHealth()
+    onHealth(health)
+    noiseFloor = -1
     captureID = UUID().uuidString
     latestPartial = ""
     let expectedCapture = captureID
@@ -196,7 +212,23 @@ final class VTSystemCapture: VTLocalCapture, @unchecked Sendable {
           Task { @MainActor in
             guard self.captureID == expectedCapture, self.state == .recording else { return }
             self.onLevel(value)
-            if value > 0.04 { self.health.lastVoice = self.now() }
+            // 低于界面“检测到声音”的固定阈值时，轻声说话会被误认为静默；
+            // 用缓慢跟随的本底噪声判断，既不漏掉轻声，也不把持续底噪当成说话。
+            if self.noiseFloor < 0 { self.noiseFloor = min(value, 0.02) }
+            let threshold = max(0.02, min(0.04, self.noiseFloor * 2))
+            if value > threshold {
+              let current = self.now()
+              // 短句间的停顿不能反复重置无回字计时。
+              let continuous =
+                self.health.lastVoice.map { current.timeIntervalSince($0) < 30 } ?? false
+              if !continuous { self.health.voiceSince = current }
+              self.health.lastVoice = current
+            } else if value < self.noiseFloor {
+              // 只在非说话段更新本底：安静时快速下探，底噪升高时缓慢上浮。
+              self.noiseFloor = self.noiseFloor * 0.9 + value * 0.1
+            } else {
+              self.noiseFloor = min(0.03, self.noiseFloor * 0.99 + value * 0.01)
+            }
           }
         },
         interrupted: {
@@ -228,14 +260,23 @@ final class VTSystemCapture: VTLocalCapture, @unchecked Sendable {
     state = .recording
     record("local_recording")
     onState(state)
-    publish(.credentials, "本地录音已开始，正在读取识别服务凭据…")
+    self.keyProvider = keyProvider
+    loadCredentials()
+  }
+  private func loadCredentials() {
+    guard let keyProvider = keyProvider else { return }
+    let expectedCapture = captureID
+    publish(.credentials, "本地录音继续，正在读取识别服务凭据…")
     credentialsTask = Task {
       let secret = await keyProvider()
       guard !Task.isCancelled, self.captureID == expectedCapture, self.state == .recording else {
         return
       }
       self.key = secret
-      self.record("credentials_ready")
+      if !secret.isEmpty {
+        self.keyProvider = nil
+        self.record("credentials_ready")
+      }
       self.connect()
     }
   }
@@ -252,11 +293,13 @@ final class VTSystemCapture: VTLocalCapture, @unchecked Sendable {
       record("credentials_unavailable")
       bufferedStart = nil
       relay.finish()
-      publish(.offline, "正在本地录音；未配置语音密钥，可结束后补转写")
+      publish(.offline, "未能读取语音密钥，本地录音继续。可重新连接，或结束后检查设置再补转写")
       return
     }
     let selected: SpeechProfile
     do { selected = try profile.validated() } catch {
+      bufferedStart = nil
+      relay.finish()
       publish(.offline, "语音配置无效；本地录音继续，请结束后检查设置")
       return
     }
@@ -267,6 +310,7 @@ final class VTSystemCapture: VTLocalCapture, @unchecked Sendable {
       connectionOffset = initial.2
       bufferedStart = nil
     } else {
+      bufferedStart = nil
       sessionID = UUID().uuidString
       connectionOffset = offset + duration
       var continuation: AsyncStream<Data>.Continuation!
@@ -284,7 +328,9 @@ final class VTSystemCapture: VTLocalCapture, @unchecked Sendable {
     socket.resume()
     health.connectedAt = nil
     health.lastResult = nil
+    health.lastFinal = nil
     health.lastVoice = nil
+    health.voiceSince = nil
     publish(.connecting, "本地录音已开始，正在连接实时识别…")
     watchdog = Task {
       try? await Task.sleep(nanoseconds: 20_000_000_000)
@@ -321,10 +367,9 @@ final class VTSystemCapture: VTLocalCapture, @unchecked Sendable {
           if let id = header["task_id"] as? String, id != expected { continue }
           switch header["event"] as? String {
           case "task-started":
-            self.watchdog?.cancel()
+            guard self.health.connectedAt == nil else { continue }
             self.health.connectedAt = self.now()
             self.record("recognition_connected")
-            self.publish(.live, "实时识别已连接；轻声时可在设置中调整灵敏度")
             self.sendTask = Task {
               do {
                 for await bytes in stream {
@@ -344,10 +389,30 @@ final class VTSystemCapture: VTLocalCapture, @unchecked Sendable {
                 }
               }
             }
+            // 收尾期间仍要发送缓冲和结束命令，但不能撤销 stop 设置的超时。
+            guard self.state == .recording else { continue }
+            self.watchdog?.cancel()
+            self.publish(.live, "实时识别已连接；轻声时可在设置中调整灵敏度")
             self.watchdog = Task {
               while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
                 if !Task.isCancelled, self.sessionID == expected { self.checkHealth() }
+              }
+            }
+            // 服务端可能半开连接：定期 ping，既能保活，也能发现“界面仍在线、实际已无响应”。
+            self.pingTask = Task {
+              while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 20_000_000_000)
+                if Task.isCancelled || self.sessionID != expected { return }
+                socket.ping { alive in
+                  Task { @MainActor in
+                    guard !alive, self.sessionID == expected, self.state == .recording else {
+                      return
+                    }
+                    self.record("recognition_ping_failed")
+                    self.connectionFailed("识别连接无响应", retry: true)
+                  }
+                }
               }
             }
           case "result-generated":
@@ -357,11 +422,17 @@ final class VTSystemCapture: VTLocalCapture, @unchecked Sendable {
               let sentence = Wire.sentence(row, offset: connectionOffset)
             {
               let final = row["sentence_end"] as? Bool == true
-              let id = "\(row["sentence_id"] ?? "")-\(row["begin_time"] ?? 0)"
+              // 服务若省略句号或时间，旧去重键会让后续整句全部被丢弃；把文字也纳入键。
+              let id = "\(row["sentence_id"] ?? "")-\(row["begin_time"] ?? 0)-\(sentence.text)"
               if !self.trace.events.contains(where: { $0.stage == "first_text" }) {
                 self.record("first_text")
               }
               self.health.lastResult = self.now()
+              if final {
+                self.health.lastFinal = self.health.lastResult
+                // 完成整句才说明结果流真正恢复；只有中间结果时仍需保留重试预算。
+                self.retryCount = 0
+              }
               self.onHealth(self.health)
               if !final || self.ids.insert(id).inserted {
                 self.latestPartial = final ? "" : sentence.text
@@ -369,14 +440,22 @@ final class VTSystemCapture: VTLocalCapture, @unchecked Sendable {
               }
             }
           case "task-finished":
-            self.finishConnection()
+            // 只有主动结束（暂停或结束录音）才是正常收尾；录音中由服务端结束任务则重建连接。
+            if self.afterStop == nil, self.state == .recording {
+              self.record("recognition_finished", code: 0)
+              self.connectionFailed("识别服务结束了当前会话，正在重新连接", retry: true)
+            } else {
+              self.finishConnection()
+            }
             return
           case "task-failed":
-            self.record(
-              "recognition_rejected",
-              code: (header["error_code"] as? NSNumber)?.intValue ?? Int(
-                header["error_code"] as? String ?? "") ?? 0)
-            self.connectionFailed("服务商拒绝识别任务，请检查地域、模型、额度和权限", retry: false)
+            let code = (header["error_code"] as? NSNumber)?.intValue ?? Int(
+              header["error_code"] as? String ?? "") ?? 0
+            self.record("recognition_rejected", code: code)
+            let reason = (header["error_message"] as? String ?? "").prefix(120)
+            self.connectionFailed(
+              "服务商拒绝识别任务" + (reason.isEmpty ? "，请检查地域、模型、额度和权限" : "：\(reason)"),
+              retry: false)
             return
           default: break
           }
@@ -391,9 +470,21 @@ final class VTSystemCapture: VTLocalCapture, @unchecked Sendable {
   }
   func checkHealth() {
     guard state == .recording else { return }
-    if health.stalled(at: now()) {
+    let current = now()
+    // 稳定在线超过一分钟的静默连接同样视为健康，避免整场会议累计消耗重试预算。
+    if health.phase == .live, health.lastVoice == nil, let opened = health.connectedAt,
+      current.timeIntervalSince(opened) >= 60
+    {
+      retryCount = 0
+    }
+    if health.stalled(at: current) {
       record("recognition_stalled")
       connectionFailed("持续检测到声音，但30秒没有返回文字", retry: true)
+      return
+    }
+    if health.stalledWithoutFinal(at: current) {
+      record("recognition_stalled")
+      connectionFailed("持续检测到声音，但两分钟没有完成整句", retry: true)
     }
   }
   func reconnect() {
@@ -402,7 +493,7 @@ final class VTSystemCapture: VTLocalCapture, @unchecked Sendable {
     preserveDraft()
     closeSocket()
     retryCount = 0
-    connect()
+    if key.isEmpty { loadCredentials() } else { connect() }
   }
   private func preserveDraft() {
     if !latestPartial.isEmpty {
@@ -433,6 +524,8 @@ final class VTSystemCapture: VTLocalCapture, @unchecked Sendable {
     guard state == .recording else { return }
     retryTask?.cancel()
     credentialsTask?.cancel()
+    keyProvider = nil
+    pingTask?.cancel()
     bufferedStart = nil
     record(pause ? "audio_paused" : "audio_stopped")
     state = .finishing
@@ -481,6 +574,8 @@ final class VTSystemCapture: VTLocalCapture, @unchecked Sendable {
   }
   private func closeSocket() {
     watchdog?.cancel()
+    pingTask?.cancel()
+    pingTask = nil
     relay.finish()
     ws?.close()
     ws = nil

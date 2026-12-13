@@ -150,6 +150,16 @@ import Foundation
     next.renameMeeting(documentID, title: "虚构重命名会议")
     let named = try next.repository!.load(documentID)!
     precondition(named.title == "虚构重命名会议" && named.utterances == restored.utterances)
+    next.recording = true
+    next.document.notes = "改名前刚记下的要点"
+    next.renameMeeting(documentID, title: "  录音时改名  ")
+    let renamed = try next.repository!.load(documentID)!
+    precondition(next.recording && renamed.title == "录音时改名" && renamed.notes == next.document.notes)
+    precondition(next.document.title == renamed.title && next.visible.contains { $0.title == renamed.title })
+    next.recording = false
+    next.renameMeeting(documentID, title: "  ")
+    precondition(next.document.title == renamed.title && !next.issue.isEmpty)
+    next.issue = ""
     let renameOther = next.documents.first { $0.id != documentID }!.id
     next.renameMeeting(renameOther, title: "虚构列表内编辑")
     precondition(
@@ -195,10 +205,29 @@ import Foundation
     precondition(
       chatReload.conversation?.last?.answer == "虚构回答二" && chatReload.draftsNoticeDismissed == true
         && chatReload.unfinished == kept)
+    let firstID = UUID().uuidString
+    let secondID = UUID().uuidString
+    let expected = "第一项（暂定）定在 12 月 13 日。\n第二项预算为 1,250 元。见 [12:35]。"
+    let raw = "第一项（暂定）定在 12 月 13 日（[\(firstID)]、[\(secondID)]）。\n第二项预算为 1,250 元（[\(firstID)]）。见 [12:35]。"
+    next.question = "测试会议问答"
+    await next.ask(call: { _, _ in raw })
+    precondition(next.answer == expected && next.document.conversation?.last?.answer == expected)
+    var oldChat = next.document
+    oldChat.conversation = [VTChatTurn(question: "原问题", answer: raw, phase: .answered)]
+    precondition(oldChat.conversationText.contains(expected) && oldChat.followup("新问题").contains(expected))
+    precondition(oldChat.conversation?.first?.answer == raw)
+    print("PASS: 清理新旧回答中的片段编号，保留分段、金额、括号及时间，历史存档原文不变。")
     try await checkLocalFirst(root)
     try await checkWorkspaceLocalFirst()
     print("PASS: 提交后立即清空输入，连续问答保留及重开，回答不覆盖下一条草稿；未定稿提示关闭后原文保留。")
     try await checkRecorderRecovery(root)
+    try await checkCredentialRetry(root)
+    try await checkLateStart(root)
+    try await checkAnalysisRetry(response)
+    try await checkEmptyTranscription()
+    try await checkAnalysisCredentials()
+    try await checkBailianSettings()
+    try await checkSingleKeyRequests(response)
     print("PASS: 新建/切换清理临时稿；未定稿持久化；列表内改名不切换会议；批量删除/恢复。")
     print("PASS: 识别结果边界的两个声音→发言人1/2；结束后尾句身份不漂移；无分离结果不造编号；统一命名同步及重开、历史保留。")
     print(
@@ -305,9 +334,19 @@ final class FakeLocalCapture: VTLocalCapture {
     "result-generated", id: oldID,
     row: ["text": "虚构尚未定稿", "begin_time": 0, "end_time": 1000, "sentence_end": false])
   try await eventually { !text.isEmpty }
-  clock = clock.addingTimeInterval(31)
+  // 长静默后断续开口，每次间隔6秒。过早重连或一直不重连都会失败。
+  var levelTicks = 0
+  r.onLevel = { _ in levelTicks += 1 }
+  clock = clock.addingTimeInterval(180)
   capture.meter?(0.5)
-  try await Task.sleep(nanoseconds: 5_000_000)
+  try await eventually { levelTicks == 1 }
+  for index in 2...6 {
+    r.checkHealth()
+    precondition(r.health.phase == .live)
+    clock = clock.addingTimeInterval(6)
+    capture.meter?(0.5)
+    try await eventually { levelTicks == index }
+  }
   r.checkHealth()
   precondition(
     r.health.phase == .retrying && r.state == .recording && !capture.stopped
@@ -407,7 +446,26 @@ final class FakeLocalCapture: VTLocalCapture {
   let w = VTWorkspace(
     recorder: recorder, credentialReader: { _ in await withCheckedContinuation { keyGate = $0 } })
   w.finalAutomatic = false
+  w.document = VTDocument()
+  w.page = "笔记"
+  w.renameMeeting(w.document.id, title: "首次打开时命名")
+  let firstTitle = try w.repository!.load(w.document.id)?.title
+  precondition(firstTitle == "首次打开时命名")
+  w.document = VTDocument()
+  let id = w.document.id
+  w.document.notes = "会前要点"
+  precondition(w.save())
+  w.document.notes = ""
+  precondition(w.save())
+  let cleared = try w.repository!.load(id)
+  precondition(cleared?.notes == "")
+  w.document.notes = "会前要点"
+  precondition(w.save())
   await w.start()
+  precondition(w.document.id == id && w.document.notes == "会前要点" && w.page == "笔记")
+  w.document.notes += "\n会中记录"
+  precondition(w.save())
+  w.recorder.onSentence(Sentence(start: 0, end: 1, text: "模拟转写"), true, "segment")
   try await eventually { keyGate != nil }
   precondition(w.recording && !w.preparing && capture.push != nil)
   capture.seconds = 2
@@ -416,6 +474,9 @@ final class FakeLocalCapture: VTLocalCapture {
   w.stop()
   keyGate?.resume(returning: "")
   try await eventually { w.recordState == "已结束" }
+  let reopened = try w.repository!.load(id)
+  precondition(reopened?.notes == "会前要点\n会中记录" && reopened?.utterances.count == 1)
+  print("PASS: 会前笔记清空后不恢复旧文字，开启录音不另建会议，转写和停止后笔记仍保留。")
   let path = w.root.appendingPathComponent("diagnostics/startup-" + w.startupTrace.id + ".json")
   try await eventually {
     guard let data = try? Data(contentsOf: path),
@@ -424,4 +485,273 @@ final class FakeLocalCapture: VTLocalCapture {
     return trace.events.contains { $0.stage == "audio_stopped" }
   }
   print("PASS: 工作台实际开始入口先录音后等待凭据，启动指示退出；诊断异步写盘保留完整结束阶段。")
+}
+
+@MainActor func checkCredentialRetry(_ root: URL) async throws {
+  let capture = FakeLocalCapture()
+  let socket = FakeSpeechSocket()
+  var reads = 0
+  let recorder = VTRecorder(
+    permission: { true }, makeCapture: { capture }, makeSocket: { _ in socket })
+  var profile = SpeechProfile()
+  profile.workspace = "fictional-workspace"
+  try await recorder.start(folder: root, offset: 0, profile: profile, keyProvider: {
+    reads += 1
+    return reads == 1 ? "" : "fictional-only"
+  })
+  try await eventually { recorder.health.phase == .offline }
+  capture.seconds = 12
+  recorder.reconnect()
+  try await eventually { !socket.sent.isEmpty }
+  precondition(reads == 2 && !capture.stopped)
+  let id = recorder.sessionID
+  var start: Double?
+  recorder.onSentence = { sentence, _, _ in start = sentence.start }
+  try socket.event("task-started", id: id)
+  try socket.event("result-generated", id: id, row: [
+    "text": "重连后", "begin_time": 500, "sentence_end": true,
+  ])
+  try await eventually { start != nil }
+  precondition(start == 12.5)
+  try recorder.stop()
+  try socket.event("task-finished", id: id)
+  try await eventually { recorder.state == .ended }
+  print("PASS: 读取凭据失败后手动重连重新读取，录音持续，时间轴保持正确。")
+}
+
+@MainActor func checkLateStart(_ root: URL) async throws {
+  let capture = FakeLocalCapture()
+  let socket = FakeSpeechSocket()
+  let recorder = VTRecorder(
+    permission: { true }, makeCapture: { capture }, makeSocket: { _ in socket })
+  var profile = SpeechProfile()
+  profile.workspace = "fictional-workspace"
+  try await recorder.start(folder: root, offset: 0, profile: profile, key: "fictional-only")
+  try await eventually { !socket.sent.isEmpty }
+  let id = recorder.sessionID
+  capture.push?(Data([0, 0]))
+  try recorder.stop()
+  try socket.event("task-started", id: id)
+  try await eventually { socket.sent.count == 3 }
+  // 即使服务端未返回 task-finished，也应在原定的十秒内解除收尾锁。
+  try await Task.sleep(nanoseconds: 10_000_000_000)
+  try await eventually { recorder.state == .ended && socket.closed }
+  print("PASS: 结束后才返回连接确认，仍发送缓冲和结束命令，服务端无响应时正常解锁。")
+}
+
+@MainActor func checkAnalysisRetry(_ response: URL) async throws {
+  let w = VTWorkspace()
+  w.document = VTFixture.source()
+  let good = try String(contentsOf: response, encoding: .utf8)
+  var calls = 0
+  w.analyze(sections: [.minutes, .graph], model: "test", scope: "malformed") { _ in
+    calls += 1
+    return calls == 1 ? "{broken" : good
+  }
+  try await eventually { !w.busy }
+  precondition(calls == 2 && w.document.analysis.graph.nodes.count == 9
+    && w.document.analysis.minutes.count == 3)
+  w.document = VTFixture.source()
+  calls = 0
+  w.analyze(sections: Set(VTSection.allCases), model: "test", scope: "partial") { _ in
+    calls += 1
+    if calls == 1 { return good.replacingOccurrences(of: "\"tasks\"", with: "\"missing\"") }
+    throw URLError(.timedOut)
+  }
+  try await eventually { !w.busy }
+  let result = try w.repository!.load(w.document.id)!.analysis
+  precondition(calls == 2 && result.states["tasks"]?.phase == .failed
+    && result.states["graph"]?.phase == .ready && result.states["minutes"]?.phase == .ready
+    && VTLayout.make(result.graph).items.count == 9 && result.minutes.count == 3)
+  let config = VTModelConfig(baseURL: "https://example.invalid", model: "test", jsonMode: true)
+  calls = 0
+  w.analyze(sections: [.minutes, .graph], model: "test", scope: "empty") { doc in
+    try await VTModelClient.request(document: doc, config: config, key: "fake") { _ in
+      calls += 1
+      return (try VTFixture.envelope("   "), 200)
+    }
+  }
+  try await eventually { !w.busy }
+  precondition(calls == 2 && w.document.analysis.graph == result.graph
+    && w.document.analysis.minutes == result.minutes && w.document.analysis.states["graph"]?.phase == .failed)
+  calls = 0
+  w.analyze(sections: [.graph], model: "test", scope: "auth") { doc in
+    try await VTModelClient.request(document: doc, config: config, key: "fake") { _ in
+      calls += 1
+      return (Data(), 401)
+    }
+  }
+  try await eventually { !w.busy }
+  precondition(calls == 1 && w.document.analysis.graph == result.graph)
+  calls = 0
+  w.analyze(sections: [.minutes], model: "test", scope: "truncated") { doc in
+    calls += 1
+    let id = doc.utterances[0].id
+    let minutes = """
+      {"minutes":[{"id":"m1","title":"议题","category":"讨论","detail":"测试","sourceIDs":["\(id)"]}]}
+      """
+    return try await VTModelClient.request(document: doc, config: config, key: "fake") { _ in
+      (try VTFixture.envelope(minutes, finish: doc.utterances.count > 3 ? "length" : "stop"), 200)
+    }
+  }
+  try await eventually { !w.busy }
+  precondition(calls == 3 && w.document.analysis.minutes.flatMap { $0.sourceIDs } == ["u1", "u4"])
+  print("PASS: 空内容和无效 JSON 只重试一次，鉴权失败不重试，截断拆分合并；待办重试超时不丢失纪要和可视化观点图，重开后可用。")
+}
+
+@MainActor func checkEmptyTranscription() async throws {
+  let w = VTWorkspace(credentialReader: { _ in "fake" })
+  w.document = VTFixture.source()
+  w.document.audio = [
+    VTAudio(path: "first.wav", offset: 0, duration: 60),
+    VTAudio(path: "second.wav", offset: 60, duration: 100),
+  ]
+  w.document.unfinished = [VTDraft(id: "draft", text: "待核对")]
+  let original = w.document
+  precondition(w.save())
+  w.supplementalTranscription { audio, _ in
+    [Sentence(start: audio.offset, end: audio.offset + 1, text: audio.offset == 0 ? "虚构结果" : "  ")]
+  }
+  try await eventually { !w.busy }
+  let stored = try w.repository!.load(original.id)
+  precondition(!w.busy && !w.issue.isEmpty && w.document == original && stored == original)
+  var gate: CheckedContinuation<[Sentence], Never>?
+  w.supplementalTranscription { _, _ in
+    await withCheckedContinuation { gate = $0 }
+  }
+  try await eventually { gate != nil }
+  w.cancel()
+  gate?.resume(returning: [Sentence(start: 0, end: 1, text: "迟到结果")])
+  try await eventually { !w.busy }
+  precondition(w.document == original && w.status.contains("已取消"))
+  print("PASS: 补转写返回空白或取消后收到迟到结果，原逐字稿和未定稿不会被覆盖。")
+}
+
+@MainActor func checkAnalysisCredentials() async throws {
+  var gate: CheckedContinuation<String, Never>?
+  let w = VTWorkspace(credentialReader: { _ in await withCheckedContinuation { gate = $0 } })
+  w.document = VTFixture.source()
+  w.recording = true
+  w.generate()
+  try await eventually { gate != nil }
+  w.recorder.onSentence(Sentence(start: 180, end: 181, text: "等待期间的新句"), true, "session")
+  gate?.resume(returning: "")
+  try await eventually { !w.busy }
+  precondition(!w.showSettings && w.issue.isEmpty && w.document.utterances.last?.text == "等待期间的新句")
+  print("PASS: 等待整理凭据期间仍可接收原文，凭据缺失不弹窗打断录音。")
+}
+
+@MainActor func checkBailianSettings() async throws {
+  let fresh = SettingsFile.fresh()
+  precondition(fresh.sharedBailian == true)
+  var speech = fresh.activeSpeech
+  speech.workspace = "  ws-fictional  "
+  var custom = fresh.activeText
+  custom.provider = "compatible"
+  custom.baseURL = "https://example.invalid/v1"
+  let separate = try fresh.configured(speech: speech, text: custom, shared: false)
+  let shared = try separate.configured(speech: speech, text: custom, shared: true)
+  precondition(shared.meetingAccount == shared.activeSpeech.keyAccount)
+  precondition(shared.meetingText.model == "qwen-plus" && shared.activeText == custom)
+  precondition(shared.meetingText.chatURL ==
+    "https://ws-fictional.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/chat/completions")
+  let saved = try JSONEncoder().encode(shared)
+  let reopened = try JSONDecoder().decode(SettingsFile.self, from: saved)
+  precondition(reopened == shared && reopened.meetingAccount == shared.meetingAccount)
+  var old = try Wire.object(saved)
+  old.removeValue(forKey: "sharedBailian")
+  let restored = try JSONDecoder().decode(SettingsFile.self, from: Wire.json(old))
+  precondition(restored.meetingAccount == custom.keyAccount && restored.meetingText == custom)
+  speech.region = "ap-southeast-1"
+  let singapore = try shared.configured(speech: speech, text: custom, shared: true)
+  precondition(singapore.meetingText.baseURL == "https://ws-fictional.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"
+    && singapore.meetingAccount != shared.meetingAccount)
+  speech.workspace = "outside.invalid/path"
+  do {
+    _ = try shared.configured(speech: speech, text: custom, shared: true)
+    preconditionFailure("不能将百炼密钥发往自定义地址")
+  } catch is AppError {}
+  let independent = try reopened.configured(speech: reopened.activeSpeech, text: custom, shared: false)
+  precondition(independent == separate && independent.meetingAccount != shared.meetingAccount)
+
+  var writes: [String: String] = [:]
+  try shared.saveKeys(speechKey: "  fake-one  ", textKey: "ignored") { writes[$0] = $1 }
+  precondition(writes == [shared.meetingAccount: "fake-one"])
+  try separate.saveKeys(speechKey: "", textKey: "fake-two") { writes[$0] = $1 }
+  precondition(writes[custom.keyAccount] == "fake-two" && writes.count == 2)
+  precondition(!String(decoding: saved, as: UTF8.self).contains("fake-one"))
+  print("PASS: 一个百炼密钥，地域与空间隔离，旧配置兼容，独立接口切换和钥匙串写入范围。")
+}
+
+private final class MeetingTransport: URLProtocol {
+  static var response = ""
+  static var requests: [URLRequest] = []
+  override class func canInit(with request: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+  override func startLoading() {
+    Self.requests.append(request)
+    let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    client?.urlProtocol(self, didLoad: try! VTFixture.envelope(Self.response))
+    client?.urlProtocolDidFinishLoading(self)
+  }
+  override func stopLoading() {}
+}
+
+@MainActor func checkSingleKeyRequests(_ response: URL) async throws {
+  let previous = Network.shared.session
+  let config = URLSessionConfiguration.ephemeral
+  config.protocolClasses = [MeetingTransport.self]
+  Network.shared.session = URLSession(configuration: config)
+  defer { Network.shared.session = previous }
+  MeetingTransport.response = try String(contentsOf: response, encoding: .utf8)
+  var reads: [String] = []
+  let w = VTWorkspace(credentialReader: { account in
+    reads.append(account)
+    return "fictional-stored"
+  })
+  var speech = w.settings.activeSpeech
+  speech.workspace = "ws-test"
+  var text = w.settings.activeText
+  text.provider = "compatible"
+  text.baseURL = "https://other.invalid/v1"
+  let draft = try w.settings.configured(speech: speech, text: text, shared: true)
+  let original = w.document
+  var report: [VTServiceCheck: String] = [:]
+  await w.checkServices(draft, speechKey: "fake-one", textKey: "ignored", jsonMode: false,
+    handshake: { cloud, key in
+      precondition(cloud.config.host == speech.host && key == "fake-one")
+      return "握手通过"
+    }, report: { report[$0] = $1 })
+  precondition(report.count == 4 && report.values.allSatisfy { $0.isEmpty })
+  precondition(w.document == original && reads.isEmpty && MeetingTransport.requests.count == 2)
+  precondition(MeetingTransport.requests.allSatisfy {
+    $0.url?.absoluteString == draft.meetingText.chatURL
+      && $0.value(forHTTPHeaderField: "Authorization") == "Bearer fake-one"
+  })
+
+  w.settings = draft
+  w.document = VTFixture.source()
+  w.generate()
+  try await eventually { !w.busy }
+  precondition(w.document.analysis.minutes.count == 3 && w.document.analysis.graph.nodes.count == 9)
+  MeetingTransport.response = "虚构答案"
+  w.question = "虚构问题"
+  await w.ask()
+  precondition(w.answer == "虚构答案" && reads == [speech.keyAccount, speech.keyAccount])
+  precondition(MeetingTransport.requests.count == 4 && MeetingTransport.requests.suffix(2).allSatisfy {
+    $0.url?.absoluteString == draft.meetingText.chatURL
+      && $0.value(forHTTPHeaderField: "Authorization") == "Bearer fictional-stored"
+  })
+
+  let separate = try draft.configured(speech: speech, text: text, shared: false)
+  await w.checkServices(separate, speechKey: "fake-one", textKey: "fake-two", jsonMode: true,
+    handshake: { _, _ in throw AppError("模拟识别故障") }, report: { report[$0] = $1 })
+  precondition(report[.speech] == "模拟识别故障" && report[.minutes] != ""
+    && report[.graph] != "" && report[.chat] == "")
+  precondition(MeetingTransport.requests.count == 6 && MeetingTransport.requests.suffix(2).allSatisfy {
+    $0.url?.absoluteString == text.chatURL
+      && $0.value(forHTTPHeaderField: "Authorization") == "Bearer fake-two"
+  })
+  print("PASS: 测试不保存或切换会议，识别、纪要、观点图、问答分别报告；整理和追问使用同一百炼密钥，独立地址仅收到独立密钥。")
 }

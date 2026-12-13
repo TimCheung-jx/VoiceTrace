@@ -20,37 +20,118 @@ struct VTRecognitionBar: View {
         Button("重新连接识别") { w.recorder.reconnect() }.disabled(
           w.recognition.phase == .connecting || w.recognition.phase == .credentials || w.preparing)
       }.font(.system(size: 11)).foregroundStyle(.secondary)
-    }.padding(.horizontal, 24).padding(.bottom, 12)
+    }.padding(.horizontal, 24).padding(.vertical, 8).background(Color.white.opacity(0.018))
   }
 }
 
-/// 时间只驱动声波的流动；幅度取自真实麦克风电平，静音时保持低幅呼吸。
-struct VTRecordingWaveform: View {
+enum VTVoiceActivity {
+  case ready, listening, thinking, paused
+  var speed: Double {
+    switch self {
+    case .ready: return 0.38
+    case .thinking: return 1.35
+    case .listening: return 2.5
+    case .paused: return 0
+    }
+  }
+}
+struct VTVoiceRing: View {
   let level: Float
+  let activity: VTVoiceActivity
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.displayScale) private var displayScale
+  private static let spectrum = Gradient(colors: [
+    Color(red: 1, green: 0.18, blue: 0.60), Color(red: 0.69, green: 0.19, blue: 1),
+    Color(red: 0.21, green: 0.49, blue: 1), Color(red: 0, green: 0.91, blue: 1),
+    Color(red: 0.12, green: 1, blue: 0.67), Color(red: 1, green: 0.79, blue: 0.13),
+    Color(red: 1, green: 0.32, blue: 0.20), Color(red: 1, green: 0.18, blue: 0.60)
+  ])
+  private static let samples = (0..<240).map { index in
+    let angle = Double(index) * .pi / 120
+    return (angle: angle, x: cos(angle), y: sin(angle))
+  }
   var body: some View {
-    HStack(spacing: 9) {
-      Circle().fill(Color.red).frame(width: 7, height: 7)
-      Text("录音中").font(.system(size: 12, weight: .semibold)).foregroundStyle(VTStyle.accent)
-      TimelineView(.animation(minimumInterval: 1.0 / 24, paused: reduceMotion)) { context in
-        Canvas { drawing, size in
-          let phase = reduceMotion ? 0 : context.date.timeIntervalSinceReferenceDate * 4
-          let loudness = max(0, min(1, Double(level)))
-          let count = 24
-          for index in 0..<count {
-            let x = Double(index) / Double(count - 1)
-            let envelope = 0.25 + 0.75 * pow(sin(x * .pi), 1.3)
-            let ripple = 0.35 + 0.65 * abs(sin(phase + x * 8))
-            let height = max(3, min(size.height, (5 + loudness * 30) * envelope * ripple))
-            let rect = CGRect(
-              x: x * (size.width - 3), y: (size.height - height) / 2, width: 2.4, height: height)
-            drawing.fill(Path(roundedRect: rect, cornerRadius: 1.2), with: .color(VTStyle.accent))
+    let active = activity != .paused && !reduceMotion
+    TimelineView(.animation(minimumInterval: activity == .ready ? 1.0 / 12 : 1.0 / 24, paused: !active)) { tick in
+      Canvas { ctx, size in
+        let radius = min(size.width, size.height) / 2
+        let center = CGPoint(x: size.width / 2, y: size.height / 2)
+        let phase = active ? tick.date.timeIntervalSinceReferenceDate * activity.speed : 0
+        let amplitude = activity == .listening && !reduceMotion ? min(1, max(0, Double(level))) : 0
+        // 纹路按屏幕像素等距排布：小窗与低倍屏少画几圈，避免糊成一片。
+        let rings = max(8, min(34, Int(radius * 0.46 * displayScale / 2.4)))
+        let ink = GraphicsContext.Shading.conicGradient(Self.spectrum, center: center)
+        let sway = 0.052 + 0.048 * amplitude
+        var contours = Array(repeating: Path(), count: rings)
+        for (index, sample) in Self.samples.enumerated() {
+          let t = sample.angle
+          // 三瓣波纹叠加在同一个环形基座上，各圈保持平行，不会疏密不均。
+          let shape = 1 + sway * sin(3 * t + phase)
+            + 0.020 * sin(3 * t - phase * 0.58 + 1.25)
+            + 0.008 * sin(9 * t + phase * 1.15 + 2.1)
+          for i in contours.indices {
+            let u = Double(i) / Double(rings - 1)
+            let r = radius * (0.42 + 0.48 * u) * shape
+            let point = CGPoint(x: center.x + sample.x * r, y: center.y + sample.y * r)
+            if index == 0 { contours[i].move(to: point) } else { contours[i].addLine(to: point) }
           }
         }
-      }.frame(width: 92, height: 30)
-    }.padding(.horizontal, 12).padding(.vertical, 7)
-      .background(VTStyle.accent.opacity(0.07)).clipShape(Capsule())
-      .accessibilityElement(children: .ignore).accessibilityLabel("正在录音，麦克风声波")
-      .accessibilityValue("音量\(Int(max(0,min(1,level))*100))%")
+        for i in contours.indices {
+          contours[i].closeSubpath()
+          let accent = i.isMultiple(of: 6) || i == rings - 1
+          let width = max(1 / displayScale, accent ? 0.9 : 0.55)
+          ctx.stroke(contours[i], with: ink, lineWidth: width)
+        }
+      }
+    }.overlay {
+      GeometryReader { proxy in
+        Image(systemName: activity == .listening ? "waveform" : activity == .paused ? "pause.fill" : "sparkles")
+          .font(.system(size: min(24, proxy.size.width * 0.24), weight: .medium)).foregroundStyle(.white)
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+      }
+    }
+      .accessibilityHidden(true)
+  }
+}
+
+// 总览封面的装饰线条。实时输入电平仅由页首声纹呈现。
+struct VTSoundRibbon: View {
+  var body: some View {
+    Canvas { ctx, size in
+      let ink = GraphicsContext.Shading.linearGradient(Gradient(colors: [
+        Color(red: 0.44, green: 0.81, blue: 0.98), Color(red: 0.68, green: 0.50, blue: 1),
+        Color(red: 0.99, green: 0.60, blue: 0.70), Color(red: 1, green: 0.81, blue: 0.54)
+      ]), startPoint: .zero, endPoint: CGPoint(x: size.width, y: size.height * 0.35))
+      for line in 0..<50 {
+        let k = Double(line) / 49
+        var path = Path()
+        for i in 0...92 {
+          let t = Double(i) / 92
+          let crest = sin(t * 5.7 + k * 2.6)
+          let y = 0.5 + 0.32 * crest * sin(t * .pi) + (k - 0.5) * (0.12 + 0.26 * cos(t * 5))
+          let point = CGPoint(x: size.width * t, y: size.height * y)
+          if i == 0 { path.move(to: point) } else { path.addLine(to: point) }
+        }
+        ctx.stroke(path, with: ink, lineWidth: line.isMultiple(of: 5) ? 1.1 : 0.55)
+      }
+    }.accessibilityHidden(true).allowsHitTesting(false)
+  }
+}
+
+struct VTListeningBackdrop: View {
+  var body: some View {
+    Canvas { ctx, size in
+      let center = CGPoint(x: size.width/2, y: size.height*0.41)
+      let rect = Path(CGRect(origin: .zero, size: size))
+      ctx.fill(rect, with: .color(Color(red: 0.066, green: 0.071, blue: 0.10)))
+      ctx.fill(rect, with: .radialGradient(Gradient(colors: [
+        Color(red: 0.26, green: 0.23, blue: 0.42).opacity(0.75), .clear
+      ]), center: center, startRadius: 12, endRadius: size.height*1.45))
+      for index in 0..<4 {
+        let r = size.height * (0.41 + 0.17 * Double(index))
+        let orbit = CGRect(x: center.x-r, y: center.y-r, width: 2*r, height: 2*r)
+        ctx.stroke(Path(ellipseIn: orbit), with: .color(.white.opacity(0.075-0.012*Double(index))), lineWidth: 0.65)
+      }
+    }.allowsHitTesting(false).accessibilityHidden(true)
   }
 }

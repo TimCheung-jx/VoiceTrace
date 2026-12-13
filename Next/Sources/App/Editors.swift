@@ -7,120 +7,165 @@ struct VTSettings: View {
   @State private var text = TextProfile()
   @State private var speechKey = ""
   @State private var textKey = ""
+  @State private var shared = true
   @State private var error = ""
   @State private var jsonMode = true
   @State private var liveAnalysis = true
   @State private var finalAnalysis = true
+  @State private var operation: Task<Void, Never>?
+  @State private var results: [VTServiceCheck: String] = [:]
+
   var body: some View {
-    VStack(alignment: .leading, spacing: 20) {
-      Text("服务与隐私").font(.title2.weight(.semibold))
-      Text("录音及资料保存在本机。识别和整理会发送至您选择的服务。密钥保存在钥匙串，留空保持原密钥。").font(.callout).foregroundStyle(
-        .secondary)
+    VStack(alignment: .leading, spacing: 14) {
+      Text("AI 服务设置").font(.title2.weight(.semibold))
+      Picker("服务模式", selection: $shared) {
+        Text("阿里云百炼 · 单 Key").tag(true)
+        Text("独立配置").tag(false)
+      }.pickerStyle(.segmented).labelsHidden().disabled(operation != nil)
+      Text(shared
+        ? "一个百炼 API Key 用于语音识别、纪要、观点图和问答。整理模型为 Qwen-Plus。"
+        : "语音由百炼识别，整理和问答使用单独配置的文字服务。")
+        .font(.callout).foregroundStyle(.secondary)
       Form {
-        Section("语音识别 · 百炼") {
-          Picker(
-            "已存配置",
-            selection: Binding(
-              get: { speech.id },
-              set: { id in
-                if let p = w.settings.speech.first(where: { $0.id == id }) {
-                  speech = p
-                  speechKey = ""
-                }
-              })
-          ) { ForEach(w.settings.speech) { p in Text(p.name).tag(p.id) } }
-          TextField("配置名称", text: $speech.name)
+        Section("阿里云百炼") {
+          if w.settings.speech.count > 1 {
+            Picker("已存配置", selection: Binding(get: { speech.id }, set: { id in
+              if let profile = w.settings.speech.first(where: { $0.id == id }) {
+                speech = profile
+                speechKey = ""
+              }
+            })) { ForEach(w.settings.speech) { Text($0.name).tag($0.id) } }
+          }
           Picker("地域", selection: $speech.region) {
             Text("北京").tag("cn-beijing")
             Text("新加坡").tag("ap-southeast-1")
           }
-          TextField("Workspace ID", text: $speech.workspace)
-          TextField("实时模型", text: $speech.realtimeModel)
-          TextField("会后模型", text: $speech.fileModel)
-          Picker(
-            "停顿后断句",
-            selection: Binding(
-              get: { speech.sentenceSilence ?? 800 }, set: { speech.sentenceSilence = $0 })
-          ) {
-            Text("快速 · 0.6秒").tag(600)
-            Text("均衡 · 0.8秒").tag(800)
-            Text("长句 · 1.3秒").tag(1300)
-          }
-          Toggle(
-            "轻声识别（可能增加环境噪音转写）",
-            isOn: Binding(get: { speech.quietSpeech ?? false }, set: { speech.quietSpeech = $0 }))
-          SecureField("API Key（留空保持）", text: $speechKey)
+          TextField("业务空间 ID", text: $speech.workspace, prompt: Text("Workspace ID"))
+          SecureField("API Key", text: $speechKey, prompt: Text("已保存的密钥可留空"))
         }
-        Section("会议整理 · 独立配置") {
-          Picker(
-            "已存配置",
-            selection: Binding(
-              get: { text.id },
-              set: { id in
-                if let p = w.settings.texts.first(where: { $0.id == id }) {
-                  text = p
-                  textKey = ""
-                }
-              })
-          ) { ForEach(w.settings.texts) { p in Text(p.name).tag(p.id) } }
-          TextField("配置名称", text: $text.name)
-          Picker("接口", selection: $text.provider) {
-            Text("DeepSeek 官方").tag("deepseek")
-            Text("兼容 Chat Completions").tag("compatible")
-          }
-          TextField("基础地址", text: $text.baseURL)
-          TextField("模型", text: $text.model)
-          SecureField("API Key（留空保持）", text: $textKey)
-          Toggle("服务支持 JSON 输出模式", isOn: $jsonMode)
-          Toggle("录音时每45秒整理草稿", isOn: $liveAnalysis)
+        if !shared { independentText }
+        Section("自动整理") {
+          Toggle("录音中每 45 秒检查并整理新内容", isOn: $liveAnalysis)
           Toggle("结束录音后自动整理", isOn: $finalAnalysis)
         }
-      }.formStyle(.grouped)
-      Button("保存配置并用虚构会议验证完整整理") {
-        do {
-          w.jsonMode = jsonMode
-          w.automatic = liveAnalysis
-          w.finalAutomatic = finalAnalysis
-          try w.saveSettings(speech: speech, text: text, speechKey: speechKey, textKey: textKey)
-          speechKey = ""
-          textKey = ""
-          dismiss()
-          w.validateWithCloud()
-        } catch { self.error = error.localizedDescription }
-      }.disabled(w.locked)
-      Text("该验证会创建独立的虚构会议并调用所选整理API，可能产生少量费用；不发送您的真实会议。").font(.caption).foregroundStyle(.secondary)
-      if !error.isEmpty { Text(error).font(.caption).foregroundStyle(.red) }
-      HStack {
-        Button("另存为新配置") {
-          speech.id = UUID().uuidString
-          speech.name += " 副本"
-          speech.legacyScope = nil
-          text.id = UUID().uuidString
-          text.name += " 副本"
-          text.legacyScope = nil
+        Section {
+          DisclosureGroup("高级设置") { advanced }
         }
-        Spacer()
-        Button("取消") { dismiss() }
-        Button("保存设置") {
-          do {
-            w.jsonMode = jsonMode
-            w.automatic = liveAnalysis
-            w.finalAutomatic = finalAnalysis
-            try w.saveSettings(speech: speech, text: text, speechKey: speechKey, textKey: textKey)
-            speechKey = ""
-            textKey = ""
-            dismiss()
-          } catch { self.error = error.localizedDescription }
-        }.buttonStyle(.borderedProminent).disabled(w.locked)
+      }.formStyle(.grouped).disabled(operation != nil)
+      HStack(spacing: 14) {
+        Button("测试连接") { run(test: true) }.disabled(w.locked || operation != nil)
+        if operation != nil { ProgressView().controlSize(.small) }
+        ForEach(VTServiceCheck.allCases, id: \.self) { item in
+          let result = results[item]
+          Label(item.rawValue, systemImage: result == nil ? "circle" :
+            result == "" ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+            .foregroundStyle(result == nil ? Color.secondary : result == "" ? Color.green : Color.orange)
+            .help(result ?? "尚未测试")
+        }
+      }.font(.callout)
+      if let failure = VTServiceCheck.allCases.first(where: { results[$0]?.isEmpty == false }) {
+        Text(failure.rawValue + " · " + (results[failure] ?? "")).font(.callout).foregroundStyle(.orange)
       }
-    }.padding(25).frame(width: 660, height: 760).background(Color(nsColor: .windowBackgroundColor))
+      if !error.isEmpty { Text(error).font(.callout).foregroundStyle(.red) }
+      Text("测试只验证语音握手，并用虚构内容测试整理和问答，可能产生少量费用。不会开启麦克风或上传真实会议。")
+        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+      Divider()
+      HStack {
+        Text("密钥保存在本机钥匙串").font(.caption).foregroundStyle(.secondary)
+        Spacer()
+        Button("取消") { operation?.cancel(); dismiss() }.keyboardShortcut(.cancelAction)
+        Button("保存设置") { run(test: false) }.buttonStyle(.borderedProminent)
+          .disabled(w.locked || operation != nil)
+      }
+    }.padding(22).frame(width: 660, height: 680).background(Color(nsColor: .windowBackgroundColor))
       .onAppear {
         speech = w.settings.activeSpeech
         text = w.settings.activeText
+        shared = w.settings.sharedBailian == true
         jsonMode = w.jsonMode
         liveAnalysis = w.automatic
         finalAnalysis = w.finalAutomatic
       }
+      .onDisappear { operation?.cancel() }
+      .onChange(of: speech) { _ in resetResults() }
+      .onChange(of: text) { _ in resetResults() }
+      .onChange(of: shared) { _ in resetResults() }
+      .onChange(of: speechKey) { _ in resetResults() }
+      .onChange(of: textKey) { _ in resetResults() }
+      .onChange(of: jsonMode) { _ in resetResults() }
+  }
+
+  private var independentText: some View {
+    Section("整理和问答") {
+      Picker("已存配置", selection: Binding(get: { text.id }, set: { id in
+        if let profile = w.settings.texts.first(where: { $0.id == id }) {
+          text = profile
+          textKey = ""
+        }
+      })) { ForEach(w.settings.texts) { Text($0.name).tag($0.id) } }
+      TextField("配置名称", text: $text.name)
+      Picker("接口", selection: $text.provider) {
+        Text("DeepSeek 官方").tag("deepseek")
+        Text("兼容 Chat Completions").tag("compatible")
+      }
+      TextField("基础地址", text: $text.baseURL)
+      TextField("模型", text: $text.model)
+      SecureField("独立 API Key", text: $textKey, prompt: Text("已保存的密钥可留空"))
+      Toggle("服务支持 JSON 输出模式", isOn: $jsonMode)
+    }
+  }
+
+  @ViewBuilder private var advanced: some View {
+    TextField("语音配置名称", text: $speech.name)
+    TextField("实时模型", text: $speech.realtimeModel)
+    TextField("会后模型", text: $speech.fileModel)
+    Picker("停顿后断句", selection: Binding(
+      get: { speech.sentenceSilence ?? 800 }, set: { speech.sentenceSilence = $0 })
+    ) {
+      Text("快速 · 0.6 秒").tag(600)
+      Text("均衡 · 0.8 秒").tag(800)
+      Text("长句 · 1.3 秒").tag(1300)
+    }
+    Toggle("轻声识别（可能增加环境噪音转写）", isOn: Binding(
+      get: { speech.quietSpeech ?? false }, set: { speech.quietSpeech = $0 }))
+    Button("另存为新配置") {
+      speech.id = UUID().uuidString
+      speech.name += " 副本"
+      speech.legacyScope = nil
+      if !shared {
+        text.id = UUID().uuidString
+        text.name += " 副本"
+        text.legacyScope = nil
+      }
+    }
+    Button("保存并用虚构会议验证完整整理") { run(test: false, validate: true) }
+      .disabled(w.locked)
+    Text("会创建独立的虚构会议并调用整理服务，可能产生费用。").font(.caption)
+  }
+
+  private func resetResults() {
+    results = [:]
+    error = ""
+  }
+  private func run(test: Bool, validate: Bool = false) {
+    resetResults()
+    operation = Task { @MainActor in
+      defer { operation = nil }
+      do {
+        let draft = try w.settings.configured(speech: speech, text: text, shared: shared)
+        if test {
+          await w.checkServices(draft, speechKey: speechKey, textKey: textKey, jsonMode: jsonMode) {
+            item, message in results[item] = message
+          }
+        } else {
+          try await w.saveSettings(
+            draft, speechKey: speechKey, textKey: textKey, jsonMode: jsonMode,
+            automatic: liveAnalysis, finalAutomatic: finalAnalysis)
+          dismiss()
+          if validate { w.validateWithCloud() }
+        }
+      } catch { self.error = error.localizedDescription }
+    }
   }
 }
 struct VTTranscriptEditor: View {
@@ -232,6 +277,8 @@ struct VTAskView: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 16) {
       HStack {
+        VTVoiceRing(level: 0, activity: w.asking ? .thinking : .ready)
+          .frame(width: 54, height: 54)
         Text("AI 会议问答").font(.title2)
         Spacer()
         Button("关闭") {
@@ -264,11 +311,12 @@ struct VTAskView: View {
                         Text("正在回复…")
                       }.font(.callout).foregroundStyle(.secondary)
                     } else {
+                      let answer = turn.readableAnswer
                       Text(
                         (try? AttributedString(
-                          markdown: turn.answer.isEmpty ? "本次请求已取消，可重新提问。" : turn.answer,
+                          markdown: answer.isEmpty ? "本次请求已取消，可重新提问。" : answer,
                           options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
-                          ?? AttributedString(turn.answer)
+                          ?? AttributedString(answer)
                       )
                       .font(.system(size: 14)).lineSpacing(6).textSelection(.enabled)
                       if turn.phase == .failed || turn.phase == .cancelled {

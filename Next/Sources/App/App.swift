@@ -1,7 +1,15 @@
 import AppKit
 import SwiftUI
 
-@main struct VoiceTraceNextApp: App {
+@main enum VoiceTraceEntry {
+  @MainActor static func main() {
+    if CommandLine.arguments.dropFirst().first == "--agent-mcp" {
+      VTAgentMCP.run(access: VTAgentAccess(root: VTWorkspace.dataRoot))
+    } else { VoiceTraceNextApp.main() }
+  }
+}
+
+struct VoiceTraceNextApp: App {
   @NSApplicationDelegateAdaptor(VTDelegate.self) var delegate
   @StateObject private var workspace = VTWorkspace()
   var body: some Scene {
@@ -86,6 +94,10 @@ import SwiftUI
         w.recognition.lastResult = Date().addingTimeInterval(-3)
         w.status = "模拟声波界面验收，未访问麦克风"
       }
+      if let mode = ProcessInfo.processInfo.environment["VTNEXT_SETTINGS"] {
+        if mode == "independent" { w.settings.sharedBailian = false }
+        w.showSettings = true
+      }
       if ProcessInfo.processInfo.environment["VTNEXT_SPEAKER_SHEET"] == "1" {
         for index in w.document.speakers.indices {
           w.document.speakers[index].name = "发言人\(index + 1)"
@@ -131,7 +143,7 @@ import SwiftUI
         try? VTLayout.make(reloaded.analysis.graph).svg(reloaded).write(
           to: folder.appendingPathComponent("graph.svg"), atomically: true, encoding: .utf8)
         try? VTExporter.graphPNG(reloaded).write(to: folder.appendingPathComponent("graph.png"))
-        try? VTExporter.pdf(title: reloaded.title, text: reloaded.plain(.minutes)).write(
+        try? VTExporter.minutesPDF(reloaded).write(
           to: folder.appendingPathComponent("minutes.pdf"))
         try? VTExporter.word(title: reloaded.title, text: reloaded.plain(.minutes)).write(
           to: folder.appendingPathComponent("minutes.docx"))
@@ -156,7 +168,10 @@ import SwiftUI
         try? rep.representation(using: .png, properties: [:])?.write(
           to: URL(fileURLWithPath: output))
       }
-      if let sheet = window.attachedSheet {
+      if w.showSettings {
+        w.showSettings = false
+        try? await Task.sleep(nanoseconds: 500_000_000)
+      } else if let sheet = window.attachedSheet {
         window.endSheet(sheet)
         w.showSpeakers = false
         w.showAsk = false

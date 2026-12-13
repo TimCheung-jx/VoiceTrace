@@ -3,16 +3,13 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 enum VTStyle {
-  static let accent = Color(red: 0.31, green: 0.27, blue: 0.9)
-  static let canvas = Color(
-    nsColor: NSColor(
-      name: nil,
-      dynamicProvider: { appearance in
-        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-          ? NSColor(calibratedRed: 0.08, green: 0.09, blue: 0.12, alpha: 1)
-          : NSColor(calibratedRed: 0.967, green: 0.972, blue: 0.98, alpha: 1)
-      }))
-  static let soft = Color(nsColor: .controlBackgroundColor)
+  static let accent = Color(red: 0.73, green: 0.66, blue: 1)
+  static let mint = Color(red: 0.56, green: 0.88, blue: 0.80)
+  static let canvas = Color(red: 0.115, green: 0.12, blue: 0.14)
+  static let soft = Color(red: 0.155, green: 0.16, blue: 0.19)
+  static let rail = Color(red: 0.085, green: 0.09, blue: 0.108)
+  static let gradient = LinearGradient(colors: [accent, Color(red: 0.53, green: 0.80, blue: 0.95)],
+    startPoint: .leading, endPoint: .trailing)
   static let line = Color.primary.opacity(0.12)
 }
 struct VTEmpty: View {
@@ -31,12 +28,16 @@ struct VTEmpty: View {
 }
 struct VTWorkbench: View {
   @ObservedObject var w: VTWorkspace
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @AppStorage(VTMinutesPalette.preferenceKey) private var minutesPalette: VTMinutesPalette = .violet
+  @Namespace private var navigationAnimation
   @State private var selection = Set<String>()
   @State private var transcriptFollow = VTTranscriptFollow()
   @State private var rename = false
   @State private var name = ""
   @State private var renameID: String?
   @State private var importPanel = false
+  @State private var agentPanel = false
   @State private var backupSheet = false
   @State private var editor: VTUtterance?
   @State private var editNode: VTNode?
@@ -84,7 +85,7 @@ struct VTWorkbench: View {
         }.font(.system(size: 11)).foregroundStyle(.secondary).padding(.horizontal, 18).frame(
           height: 29)
       }.frame(minWidth: 660)
-    }.background(Color(nsColor: .windowBackgroundColor)).tint(VTStyle.accent).frame(
+    }.background(VTStyle.canvas).preferredColorScheme(.dark).tint(VTStyle.accent).frame(
       minWidth: 960, minHeight: 680
     )
     .onChange(of: w.document.id) { _ in transcriptFollow.returnToLatest() }
@@ -97,6 +98,7 @@ struct VTWorkbench: View {
     .sheet(isPresented: $w.showStartupInfo) { VTStartupInfoView(w: w) }
     .sheet(item: $editor) { row in VTTranscriptEditor(w: w, row: row) }
     .sheet(item: $editNode) { node in VTNodeEditor(w: w, node: node) }
+    .sheet(isPresented: $agentPanel) { VTAgentPanel(w: w) }
     .sheet(isPresented: $backupSheet) { VTHistoryView(w: w) }
     .alert(
       "声迹", isPresented: Binding(get: { !w.issue.isEmpty }, set: { if !$0 { w.issue = "" } })
@@ -105,19 +107,39 @@ struct VTWorkbench: View {
     } message: {
       Text(w.issue)
     }
-    .alert("重命名会议", isPresented: $rename) {
-      TextField("会议名称", text: $name)
-      Button("取消", role: .cancel) {}
-      Button("保存") {
-        w.renameMeeting(renameID ?? w.document.id, title: name)
-      }
+    .sheet(isPresented: $rename) {
+      VStack(alignment: .leading, spacing: 16) {
+        Text("修改会议名称").font(.title2.weight(.semibold))
+        TextField("会议名称", text: $name).textFieldStyle(.roundedBorder)
+          .onSubmit { saveName() }
+        HStack {
+          if !validName { Text("请输入 1 至 160 个字").font(.caption).foregroundStyle(.secondary) }
+          Spacer()
+          Button("取消") { rename = false }.keyboardShortcut(.cancelAction)
+          Button("保存") { saveName() }.keyboardShortcut(.defaultAction).disabled(!validName)
+        }
+      }.padding(22).frame(width: 420)
     }
+  }
+  private var validName: Bool {
+    (1...160).contains(name.trimmingCharacters(in: .whitespacesAndNewlines).count)
+  }
+  private func beginRename(_ doc: VTDocument) {
+    renameID = doc.id
+    name = doc.title
+    rename = true
+  }
+  private func saveName() {
+    guard rename, validName, let id = renameID else { return }
+    rename = false
+    w.renameMeeting(id, title: name)
   }
   private var sidebar: some View {
     VStack(alignment: .leading, spacing: 18) {
       HStack(spacing: 9) {
-        Image(systemName: "waveform.circle.fill").font(.system(size: 27)).foregroundStyle(
-          VTStyle.accent)
+        Image(systemName: "waveform").font(.system(size: 21, weight: .semibold))
+          .foregroundStyle(VTStyle.rail).frame(width: 40, height: 40)
+          .background(VTStyle.gradient, in: RoundedRectangle(cornerRadius: 13))
         VStack(alignment: .leading, spacing: 2) {
           Text("声迹").font(.system(size: 18, weight: .semibold))
           Text("VoiceTrace").font(.system(size: 10)).foregroundStyle(.secondary)
@@ -126,9 +148,14 @@ struct VTWorkbench: View {
       Button {
         w.create()
       } label: {
-        Label("新建会议", systemImage: "plus").frame(maxWidth: .infinity)
-      }.buttonStyle(.borderedProminent).controlSize(.large).disabled(w.locked || !w.saved)
-      TextField("搜索会议", text: $w.search).textFieldStyle(.roundedBorder)
+        Label("新建会议", systemImage: "plus").font(.headline).foregroundStyle(VTStyle.rail)
+          .frame(maxWidth: .infinity).padding(.vertical, 10)
+          .background(VTStyle.gradient, in: RoundedRectangle(cornerRadius: 11))
+      }.buttonStyle(.plain).disabled(w.locked || !w.saved)
+      HStack(spacing: 8) {
+        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+        TextField("搜索会议", text: $w.search).textFieldStyle(.plain)
+      }.padding(10).background(VTStyle.soft, in: RoundedRectangle(cornerRadius: 10))
       HStack {
         Button("会议库") {
           w.showTrash = false
@@ -159,16 +186,14 @@ struct VTWorkbench: View {
                   Text("\(doc.utterances.count) 段")
                 }.font(.system(size: 10)).foregroundStyle(.secondary)
               }.padding(12).background(
-                w.document.id == doc.id ? VTStyle.accent.opacity(0.09) : Color.clear
+                w.document.id == doc.id ? VTStyle.accent.opacity(0.16) : Color.clear
               ).clipShape(RoundedRectangle(cornerRadius: 8))
             }.buttonStyle(.plain).disabled(w.locked || !w.saved).contextMenu {
               if doc.trashed {
                 Button("恢复会议") { w.moveToTrash([doc.id], restore: true) }
               } else {
                 Button("重命名") {
-                  renameID = doc.id
-                  name = doc.title
-                  rename = true
+                  beginRename(doc)
                 }
                 Button("移入最近删除", role: .destructive) { w.moveToTrash([doc.id]) }
               }
@@ -177,6 +202,9 @@ struct VTWorkbench: View {
         }
       }
       Spacer(minLength: 0)
+      Button { agentPanel = true } label: {
+        Label("个人 Agent 授权", systemImage: "key")
+      }.buttonStyle(.plain).disabled(w.document.trashed)
       Menu {
         Button("导入旧版会议资料…") { chooseImport() }
         Button("导入逐字稿…") { importTranscript() }
@@ -201,62 +229,92 @@ struct VTWorkbench: View {
       } label: {
         Label("设置与服务", systemImage: "slider.horizontal.3")
       }.buttonStyle(.plain)
-      Text("0.13.1 · 待真实试录验收").font(.system(size: 10)).foregroundStyle(.secondary)
-    }.padding(.horizontal, 16).padding(.bottom, 20).background(.ultraThinMaterial)
+      Text("VoiceTrace  0.13.1").font(.system(size: 10)).foregroundStyle(.secondary)
+    }.padding(.horizontal, 16).padding(.bottom, 20).background(VTStyle.rail)
+  }
+  private var voiceActivity: VTVoiceActivity {
+    if w.asking { return .thinking }
+    if w.recording { return .listening }
+    if w.busy { return .thinking }
+    return w.recordState == "已暂停" ? .paused : .ready
   }
   private var header: some View {
-    HStack(alignment: .center, spacing: 18) {
-      VStack(alignment: .leading, spacing: 6) {
-        Text(w.document.title).font(.system(size: 21, weight: .semibold)).lineLimit(1)
-          .textSelection(.enabled)
+    let compact = w.page != "总览"
+    return HStack(spacing: 12) {
+      VStack(alignment: .leading, spacing: 10) {
+        Button {
+          beginRename(w.document)
+        } label: {
+          HStack(spacing: 7) {
+            Text(w.document.title).font(.system(size: 23, weight: .semibold)).lineLimit(1)
+            Image(systemName: "pencil").font(.callout).foregroundStyle(.secondary)
+          }.contentShape(Rectangle())
+        }.buttonStyle(.plain).help("点击修改会议名称")
+          .disabled(w.document.trashed || !w.saved)
         HStack(spacing: 12) {
           Text(w.document.created, style: .date)
-          Text(w.recordState)
+          Circle().fill(w.recording ? VTStyle.mint : Color.secondary).frame(width: 5, height: 5)
+          Text(w.recordState).foregroundStyle(w.recording ? VTStyle.mint : Color.secondary)
 
         }.font(.system(size: 11)).foregroundStyle(.secondary)
       }
-      Spacer(minLength: 10)
-      if w.recording {
-        VTRecordingWaveform(level: w.level).fixedSize(horizontal: true, vertical: false)
-        Button("暂停") { w.stop(pause: true) }.buttonStyle(.bordered)
-        Button {
-          w.stop()
-        } label: {
-          Label("结束录音", systemImage: "stop.fill")
-        }.buttonStyle(.borderedProminent).tint(.red)
-      } else if w.preparing || w.recordState == "正在启动麦克风" {
-        ProgressView().controlSize(.small)
-        Text("正在启动麦克风…").font(.callout)
-      } else {
-        Button {
-          Task { await w.start() }
-        } label: {
-          Label(
-            w.recordState == "已暂停" ? "继续录音" : w.document.audio.isEmpty ? "开始录音" : "追加录音",
-            systemImage: "mic.fill")
-        }.buttonStyle(.borderedProminent).disabled(w.locked || w.document.trashed || !w.saved)
-      }
-      Button {
-        w.showAsk = true
-      } label: {
-        Label("AI 问答", systemImage: "bubble.left.and.text.bubble.right")
-      }.buttonStyle(.bordered).disabled(w.document.utterances.isEmpty).help("向本次会议提问")
-    }.controlSize(.large).padding(.horizontal, 24).padding(.vertical, 20)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      Button { w.showAsk = true } label: {
+        VStack(spacing: compact ? 1 : 4) {
+          VTVoiceRing(level: w.level, activity: voiceActivity)
+            .frame(width: compact ? 82 : 148, height: compact ? 82 : 148)
+          HStack(spacing: 5) {
+            Text("声迹 AI").font(.system(size: 13, weight: .semibold))
+            Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
+          }.foregroundStyle(Color(red: 0.83, green: 0.84, blue: 0.96))
+        }.contentShape(Rectangle())
+      }.buttonStyle(.plain).accessibilityLabel("声迹 AI，打开会议问答")
+        .help(w.document.utterances.isEmpty ? "会议有原文后可提问" : "向本次会议提问")
+        .disabled(w.document.utterances.isEmpty || w.document.trashed)
+      HStack(spacing: 9) {
+        if w.recording {
+          Button("暂停") { w.stop(pause: true) }.buttonStyle(.bordered)
+          Button {
+            w.stop()
+          } label: {
+            Label("结束录音", systemImage: "stop.fill")
+          }.buttonStyle(.borderedProminent).tint(.red)
+        } else if w.preparing || w.recordState == "正在启动麦克风" {
+          ProgressView().controlSize(.small)
+          Text("正在启动麦克风…").font(.callout)
+        } else {
+          Button {
+            Task { await w.start() }
+          } label: {
+            Label(
+              w.recordState == "已暂停" ? "继续录音" : w.document.audio.isEmpty ? "开始录音" : "追加录音",
+              systemImage: "mic.fill").foregroundStyle(VTStyle.rail)
+          }.buttonStyle(.borderedProminent).disabled(w.locked || w.document.trashed || !w.saved)
+        }
+      }.controlSize(.regular).frame(maxWidth: .infinity, alignment: .trailing)
+    }.padding(.horizontal, 27).padding(.top, compact ? 6 : 12).padding(.bottom, compact ? 7 : 14)
+      .background { VTListeningBackdrop() }
   }
   private var navigation: some View {
     HStack(spacing: 4) {
       ForEach(["总览", "原文", "观点图", "会议纪要", "行动", "笔记"], id: \.self) { page in
         Button {
-          w.page = page
+          withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.19)) { w.page = page }
         } label: {
-          Text(page == "行动" ? "待办清单" : page).font(
+          Label(page == "行动" ? "待办清单" : page, systemImage: ["总览": "square.grid.2x2", "原文": "text.alignleft",
+            "观点图": "point.3.connected.trianglepath.dotted", "会议纪要": "doc.text", "行动": "checklist",
+            "笔记": "square.and.pencil"][page] ?? "doc").font(
             .system(size: 13, weight: w.page == page ? .semibold : .regular)
           ).padding(
-            .horizontal, 15
+            .horizontal, 10
           ).padding(.vertical, 10).foregroundStyle(
-            w.page == page ? VTStyle.accent : Color.secondary
-          ).background(w.page == page ? VTStyle.accent.opacity(0.07) : Color.clear).clipShape(
-            RoundedRectangle(cornerRadius: 7))
+            w.page == page ? VTStyle.rail : Color.secondary
+          ).background {
+            if w.page == page {
+              RoundedRectangle(cornerRadius: 9).fill(VTStyle.gradient)
+                .matchedGeometryEffect(id: "tab", in: navigationAnimation)
+            }
+          }
         }.buttonStyle(.plain)
       }
       Spacer()
@@ -285,7 +343,8 @@ struct VTWorkbench: View {
           VTExporter.exportWord(title: w.document.title + "-" + exportPageName, text: exportText)
         }
         Button("下载 PDF 文件…") {
-          VTExporter.exportPDF(title: w.document.title + "-" + exportPageName, text: exportText)
+          VTExporter.exportPDF(title: w.document.title + "-" + exportPageName, text: exportText,
+            minutes: w.page == "会议纪要" ? w.document : nil)
         }
         Button("下载 Markdown…") { exportTextFile() }
         Button("下载纯文本…") { exportTextFile(ext: "txt") }
@@ -305,6 +364,7 @@ struct VTWorkbench: View {
           graph: w.page == "观点图")
       }.frame(width: 74, height: 27)
       Spacer()
+      if w.page == "会议纪要" { VTMinutesPalettePicker(selection: $minutesPalette) }
       if w.page == "会议纪要" || w.page == "观点图" || w.page == "行动" {
         Menu("更多") {
           Button(w.document.protected.contains(currentSection.rawValue) ? "解除当前成果保护" : "保护当前成果") {
@@ -350,15 +410,15 @@ struct VTWorkbench: View {
       } else if w.page == "笔记" {
         VStack(alignment: .leading, spacing: 12) {
           Text("会议笔记").font(.title2.weight(.semibold))
-          Text("手动记录，自动保存。AI 整理不会改写此处。").font(.callout).foregroundStyle(.secondary)
-          TextEditor(
-            text: Binding(
-              get: { w.document.notes },
-              set: {
-                w.document.notes = $0
-                w.save()
-              })
-          ).font(.system(size: 15)).scrollContentBackground(.hidden)
+          Text("在下方输入笔记，内容自动保存。AI 整理不会改写此处。").font(.callout).foregroundStyle(.secondary)
+          VTNotesEditor(text: $w.document.notes, save: { w.save() })
+            .id(w.document.id)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .overlay {
+              RoundedRectangle(cornerRadius: 8).stroke(VTStyle.accent.opacity(0.5), lineWidth: 1)
+                .allowsHitTesting(false)
+            }
         }.padding(24)
       } else if w.page == "会议纪要" {
         minutes
@@ -419,18 +479,14 @@ struct VTWorkbench: View {
             Button(doc.title) { w.open(doc) }.buttonStyle(.plain).disabled(w.locked)
             Spacer()
             Button {
-              renameID = doc.id
-              name = doc.title
-              rename = true
+              beginRename(doc)
             } label: {
               Image(systemName: "pencil")
             }.buttonStyle(.borderless).help("重命名会议").disabled(w.locked || doc.trashed)
           }.contextMenu {
             Button("打开会议") { w.open(doc) }.disabled(w.locked)
             Button("重命名") {
-              renameID = doc.id
-              name = doc.title
-              rename = true
+              beginRename(doc)
             }.disabled(w.locked || doc.trashed)
             Button(doc.trashed ? "恢复会议" : "移入最近删除") {
               w.moveToTrash([doc.id], restore: doc.trashed)
@@ -450,23 +506,32 @@ struct VTWorkbench: View {
   private var overview: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 22) {
-        Text("会议总览").font(.title2.weight(.semibold))
-        Text(
-          "录音 " + vtTime(w.document.audio.reduce(0) { $0 + $1.duration })
-            + "    原文 \(w.document.utterances.count) 段    已区分声音 \(w.document.speakers.count) 位"
-        ).font(.callout).foregroundStyle(.secondary)
+        Text("会议总览").font(.system(size: 25, weight: .semibold))
+        HStack(spacing: 12) {
+          metric("录音时长", vtTime(w.document.audio.reduce(0) { $0 + $1.duration }), "waveform", VTStyle.accent)
+          metric("原文段数", String(w.document.utterances.count), "text.alignleft", VTStyle.mint)
+          metric("已区分声音", String(w.document.speakers.count), "person.2", .orange)
+        }
         if w.document.utterances.isEmpty {
-          VTEmpty(title: "尚无会议内容", detail: "点击开始录音，或导入逐字稿后生成会议成果。", symbol: "waveform")
-          Button("导入逐字稿…") { importTranscript() }
+          HStack {
+            VStack(alignment: .leading, spacing: 12) {
+              Text("开始一场会议").font(.title2.weight(.semibold))
+              Text("录音或导入逐字稿后，即可整理会议纪要和观点图。").foregroundStyle(.secondary)
+              Button("导入逐字稿…") { importTranscript() }
+            }
+            Spacer()
+            VTSoundRibbon().frame(width: 150, height: 100)
+          }.padding(22).background(VTStyle.soft, in: RoundedRectangle(cornerRadius: 16))
+            .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(VTStyle.accent.opacity(0.24)))
         } else {
           if w.document.analysis.minutes.isEmpty {
             Text("点击右上角“整理会议”，生成纪要、观点图与待办清单。").foregroundStyle(.secondary)
           }
-          ForEach(Array(w.document.analysis.minutes.prefix(3))) { row in
-            VStack(alignment: .leading, spacing: 8) {
-              Text(row.category + " · " + row.title).font(.headline)
-              Text(row.detail).lineSpacing(5).textSelection(.enabled)
-              sourceButtons(row.sourceIDs)
+          let highlights = Array(w.document.analysis.minutes.prefix(3))
+          if let lead = highlights.first(where: { $0.category == "决定" }) ?? highlights.first {
+            highlight(lead, lead: true)
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 245), spacing: 14)], alignment: .leading, spacing: 14) {
+              ForEach(highlights.filter { $0.id != lead.id }) { row in highlight(row, lead: false) }
             }
           }
           Button("查看完整会议纪要") { w.page = "会议纪要" }
@@ -496,82 +561,75 @@ struct VTWorkbench: View {
       }.padding(28).frame(maxWidth: 850, alignment: .leading).frame(maxWidth: .infinity)
     }
   }
+  private func highlight(_ row: VTMinute, lead: Bool) -> some View {
+    let color: Color = row.category == "决定" ? VTStyle.mint : row.category == "待确认" ? .orange : VTStyle.accent
+    return VStack(alignment: .leading, spacing: 12) {
+      Label(row.category, systemImage: row.category == "决定" ? "checkmark.seal" : row.category == "待确认" ? "questionmark.circle" : "text.alignleft")
+        .font(.caption.weight(.semibold)).foregroundStyle(color)
+      Text(row.title).font(.system(size: lead ? 22 : 16, weight: .semibold))
+      Text(row.detail).font(.callout).lineSpacing(4).textSelection(.enabled)
+      sourceButtons(row.sourceIDs)
+    }.padding(lead ? 22 : 16).frame(maxWidth: .infinity, alignment: .leading)
+      .background {
+        RoundedRectangle(cornerRadius: 16).fill(VTStyle.soft)
+        if lead {
+          LinearGradient(colors: [Color(red: 0.14, green: 0.14, blue: 0.23),
+            Color(red: 0.17, green: 0.14, blue: 0.28), Color(red: 0.23, green: 0.18, blue: 0.32)],
+            startPoint: .leading, endPoint: .trailing)
+        }
+      }.clipShape(RoundedRectangle(cornerRadius: 16))
+      .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(lead ? VTStyle.accent.opacity(0.40) : VTStyle.line))
+  }
+  private func metric(_ label: String, _ value: String, _ icon: String, _ color: Color) -> some View {
+    VStack(alignment: .leading, spacing: 14) {
+      HStack {
+        Text(label).font(.callout).foregroundStyle(.secondary)
+        Spacer()
+        Image(systemName: icon).font(.system(size: 13, weight: .medium)).foregroundStyle(color)
+          .frame(width: 29, height: 29).background(color.opacity(0.12), in: RoundedRectangle(cornerRadius: 9))
+      }
+      Text(value).font(.system(size: 24, weight: .semibold, design: .rounded)).monospacedDigit()
+    }.frame(maxWidth: .infinity, alignment: .leading).padding(18)
+      .background(LinearGradient(colors: [VTStyle.soft, color.opacity(0.045)], startPoint: .topLeading,
+        endPoint: .bottomTrailing), in: RoundedRectangle(cornerRadius: 16))
+      .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(VTStyle.line))
+  }
   private var minutes: some View {
-    ScrollView {
-      VStack(alignment: .leading, spacing: 26) {
-        HStack {
-          Text("AI 会议纪要").font(.title2.weight(.semibold))
-          Spacer()
-          Button("导出 Word") {
-            VTExporter.exportWord(title: w.document.title, text: w.document.plain(.minutes))
-          }.disabled(w.document.analysis.minutes.isEmpty)
-          Button("导出 PDF") {
-            VTExporter.exportPDF(title: w.document.title, text: w.document.plain(.minutes))
-          }.disabled(w.document.analysis.minutes.isEmpty)
-        }
-        if w.document.utterances.isEmpty {
-          VTEmpty(title: "从一场会议开始", detail: "录音或导入原文，也可以先用虚构资料检查新工作台。", symbol: "waveform")
-          HStack(spacing: 15) {
-            Button("运行虚构流程验收") {
-              if let url = Bundle.main.url(forResource: "response", withExtension: "json") {
-                w.loadFixture(url)
-              }
-            }.buttonStyle(.borderedProminent)
-            Button("导入旧版会议资料…") { chooseImport() }
-          }.frame(maxWidth: .infinity)
-          Text("虚构验收只验证工程链路，不调用真实API。").font(.caption).foregroundStyle(.secondary).frame(
-            maxWidth: .infinity)
-        } else if w.document.analysis.minutes.isEmpty {
-          VTEmpty(
-            title: "会议尚未整理", detail: "点击右上角“整理会议”，生成纪要、思维导图、分歧和行动事项。生成后可导出 Word、PDF 或图形文件。",
-            symbol: "doc.text.magnifyingglass")
-        } else {
-          ForEach(["决定", "待确认", "讨论", "背景"], id: \.self) { category in
-            let rows = w.document.analysis.minutes.filter { $0.category == category }
-            if !rows.isEmpty {
-              VStack(alignment: .leading, spacing: 15) {
-                Text(category).font(.system(size: 19, weight: .semibold))
-                ForEach(rows) { row in
-                  VStack(alignment: .leading, spacing: 9) {
-                    Text(row.title).font(.system(size: 15, weight: .semibold))
-                    Text(row.detail).font(.system(size: 14)).lineSpacing(6).textSelection(.enabled)
-                    sourceButtons(row.sourceIDs)
-                  }.frame(maxWidth: .infinity, alignment: .leading)
+    ScrollViewReader { proxy in
+      ScrollView {
+        VStack(alignment: .leading, spacing: 22) {
+          if !w.document.analysis.minutes.isEmpty || !w.document.analysis.chapters.isEmpty {
+            VTMinutesView(report: VTMinutesReport(w.document), palette: minutesPalette, proxy: proxy) { ids in
+              w.reveal(w.document.sources(ids).map(\.id))
+              w.page = "原文"
+            }.id(w.document.id)
+          } else if w.document.utterances.isEmpty {
+            VTEmpty(title: "从一场会议开始", detail: "录音或导入原文，也可以先用虚构资料检查新工作台。", symbol: "waveform")
+            HStack(spacing: 15) {
+              Button("运行虚构流程验收") {
+                if let url = Bundle.main.url(forResource: "response", withExtension: "json") {
+                  w.loadFixture(url)
                 }
-                Divider()
+              }.buttonStyle(.borderedProminent)
+              Button("导入旧版会议资料…") { chooseImport() }
+            }.frame(maxWidth: .infinity)
+            Text("虚构验收只验证工程链路，不调用真实API。").font(.caption).foregroundStyle(.secondary).frame(
+              maxWidth: .infinity)
+          } else {
+            VTEmpty(
+              title: "会议尚未整理", detail: "点击右上角“整理会议”，生成纪要、思维导图、分歧和行动事项。生成后可导出 Word、PDF 或图形文件。",
+              symbol: "doc.text.magnifyingglass")
+          }
+          if let legacy = w.document.legacyText {
+            DisclosureGroup("查看导入时保留的旧版文字") {
+              ForEach(legacy.keys.sorted(), id: \.self) { key in
+                Text(key).font(.headline)
+                Text(legacy[key] ?? "").font(.callout).textSelection(.enabled)
               }
             }
           }
-        }
-        if !w.document.analysis.chapters.isEmpty {
-          VStack(alignment: .leading, spacing: 15) {
-            Text("会议章节").font(.title3.weight(.semibold))
-            ForEach(w.document.analysis.chapters) { chapter in
-              HStack(alignment: .top, spacing: 15) {
-                Button(
-                  w.document.sources(chapter.sourceIDs).first.map { w.document.timeLabel($0) }
-                    ?? "—"
-                ) {
-                  w.reveal(chapter.sourceIDs)
-                  w.page = "原文"
-                }.font(.system(size: 12, design: .monospaced))
-                VStack(alignment: .leading, spacing: 7) {
-                  Text(chapter.title).font(.callout.bold())
-                  Text(chapter.detail).font(.callout).foregroundStyle(.secondary)
-                }
-              }
-            }
-          }
-        }
-        if let legacy = w.document.legacyText {
-          DisclosureGroup("查看导入时保留的旧版文字") {
-            ForEach(legacy.keys.sorted(), id: \.self) { key in
-              Text(key).font(.headline)
-              Text(legacy[key] ?? "").font(.callout).textSelection(.enabled)
-            }
-          }
-        }
-      }.padding(28).frame(maxWidth: 850, alignment: .leading).frame(maxWidth: .infinity)
+        }.frame(maxWidth: 850, alignment: .leading).frame(maxWidth: .infinity).padding(18)
+      }
     }
   }
   private var transcript: some View {
@@ -585,7 +643,12 @@ struct VTWorkbench: View {
               Button("未定稿（\((w.document.unfinished?.count ?? 0))）") { w.showDrafts = true }
             }
             Button("确认发言人身份") { w.showSpeakers = true }.disabled(w.locked)
-            Button("会后区分发言人") { importPanel = true }.disabled(w.locked || w.document.audio.isEmpty)
+            Button("会后补转写与区分发言人") { importPanel = true }
+              .disabled(w.locked || w.document.audio.isEmpty)
+          }
+          if !w.recording && !w.locked && !w.document.audio.isEmpty && w.document.utterances.isEmpty {
+            Label("录音已保存，尚无正式原文。请检查语音设置，补转写后再整理纪要和观点图。",
+              systemImage: "exclamationmark.circle").font(.callout).foregroundStyle(.secondary)
           }
           HStack(spacing: 15) {
             Toggle(
@@ -675,7 +738,7 @@ struct VTWorkbench: View {
           }
       }
     }.confirmationDialog("会后补转写会备份当前逐字稿并生成新版本，音频将发送到所选语音服务。", isPresented: $importPanel) {
-      Button("备份并补转写") { Task { await w.supplementalTranscription() } }
+      Button("备份并补转写") { w.supplementalTranscription() }
     }
   }
   private func jumpToLatest(_ proxy: ScrollViewProxy) {
@@ -764,7 +827,7 @@ struct VTWorkbench: View {
     }.background(.background)
   }
   private func sourceButtons(_ ids: [String]) -> some View {
-    HStack(spacing: 10) {
+    ScrollView(.horizontal, showsIndicators: false) { HStack(spacing: 10) {
       ForEach(w.document.sources(ids).prefix(6)) { row in
         Button {
           w.reveal([row.id])
@@ -773,7 +836,7 @@ struct VTWorkbench: View {
           Label(w.document.timeLabel(row), systemImage: "text.quote").font(.system(size: 11))
         }.buttonStyle(.borderless)
       }
-    }
+    } }
   }
   private var exportPageName: String { w.page == "行动" ? "待办清单" : w.page }
   private var exportText: String { w.document.pageText(w.page, disputes: w.onlyDisputes) }
@@ -861,6 +924,52 @@ struct VTWorkbench: View {
         w.status = "已导入文本。无音频时间信息的行使用顺序标记，非真实会议时间"
         w.save()
       } catch { w.issue = "无法读取UTF-8文字文件" }
+    }
+  }
+}
+
+// 录音时电平和转写会频繁刷新。让原生编辑器保留选区与中文输入法的组词状态。
+private struct VTNotesEditor: NSViewRepresentable {
+  @Binding var text: String
+  let save: () -> Void
+
+  func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+  func makeNSView(context: Context) -> NSScrollView {
+    let scroll = Editor.scrollableTextView()
+    let editor = scroll.documentView as! NSTextView
+    editor.isRichText = false
+    editor.allowsUndo = true
+    editor.font = .systemFont(ofSize: 15)
+    editor.textContainerInset = NSSize(width: 10, height: 12)
+    editor.setAccessibilityLabel("会议笔记")
+    editor.string = text
+    editor.delegate = context.coordinator
+    return scroll
+  }
+
+  func updateNSView(_ scroll: NSScrollView, context: Context) {
+    context.coordinator.parent = self
+    guard let editor = scroll.documentView as? NSTextView,
+      !editor.hasMarkedText(), editor.string != text else { return }
+    editor.string = text
+  }
+
+  private final class Editor: NSTextView {
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      guard window != nil else { return }
+      DispatchQueue.main.async { self.window?.makeFirstResponder(self) }
+    }
+  }
+
+  @MainActor final class Coordinator: NSObject, NSTextViewDelegate {
+    var parent: VTNotesEditor
+    init(_ parent: VTNotesEditor) { self.parent = parent }
+    func textDidChange(_ notification: Notification) {
+      guard let editor = notification.object as? NSTextView, !editor.hasMarkedText() else { return }
+      parent.text = editor.string
+      parent.save()
     }
   }
 }

@@ -27,3 +27,74 @@ extension VTDocument {
     }
   }
 }
+
+// 仅按共用原文关联章节与纪要。跨章节要点只展示一次，不猜测无引用的归属。
+struct VTMinutesReport {
+  struct Topic {
+    let title: String
+    let summary: String
+    let ids: [String]
+    let range: String
+    var rows: [VTMinute]
+  }
+  let title: String
+  let date: String
+  let intro: String
+  let tags: [String]
+  let duration: String?
+  let topics: [Topic]
+  let labels: [String: String]
+
+  init(_ doc: VTDocument) {
+    title = doc.title
+    let formatter = DateFormatter()
+    formatter.dateFormat = "yyyy年M月d日  HH:mm"
+    date = formatter.string(from: doc.created)
+    let analysis = doc.analysis
+    intro = (analysis.minutes.first { $0.category == "背景" } ?? analysis.minutes.first)?.detail ?? ""
+    var keywords: [String] = []
+    for node in analysis.graph.nodes where node.kind == .topic && node.title.count <= 12 {
+      if !keywords.contains(node.title) { keywords.append(node.title) }
+      if keywords.count == 3 { break }
+    }
+    tags = keywords
+    let seconds = doc.audio.reduce(0) { $0 + $1.duration }
+    let sequence = doc.timing == "sequence"
+    if seconds > 0 { duration = "录音时长  " + vtTime(seconds) }
+    else if !sequence, let end = doc.utterances.map(\.end).max(), end > 0 {
+      duration = "原文截至  " + vtTime(end)
+    } else { duration = nil }
+    var index: [String: Int] = [:]
+    var times: [String: String] = [:]
+    for (i, row) in doc.utterances.enumerated() {
+      index[row.id] = i
+      times[row.id] = sequence ? "第\(i + 1)段" : vtTime(row.start)
+    }
+    labels = times
+    func topic(_ name: String, _ summary: String, _ ids: [String], _ rows: [VTMinute]) -> Topic {
+      let positions = Set(ids.compactMap { index[$0] }).sorted()
+      let ordered = positions.map { doc.utterances[$0].id }
+      var range = ""
+      if let first = ordered.first, let last = ordered.last {
+        let start = times[first] ?? ""
+        let end = sequence ? times[last] ?? "" : vtTime(positions.map { doc.utterances[$0].end }.max() ?? 0)
+        range = start == end ? start : start + " – " + end
+      }
+      return Topic(title: name, summary: summary, ids: ordered, range: range, rows: rows)
+    }
+    func start(_ topic: Topic) -> Int { topic.ids.first.flatMap { index[$0] } ?? .max }
+    var groups = analysis.chapters.map { topic($0.title, $0.detail, $0.sourceIDs, []) }
+      .sorted { start($0) < start($1) }
+    let references = groups.map { Set($0.ids) }
+    for var row in analysis.minutes {
+      row.sourceIDs = row.sourceIDs.sorted { (index[$0] ?? .max) < (index[$1] ?? .max) }
+      let hits = references.map { $0.intersection(row.sourceIDs).count }
+      if let best = hits.max(), best > 0, let i = hits.firstIndex(of: best) {
+        groups[i].rows.append(row)
+      } else {
+        groups.append(topic(row.title, "", row.sourceIDs, [row]))
+      }
+    }
+    topics = groups.sorted { start($0) < start($1) }
+  }
+}

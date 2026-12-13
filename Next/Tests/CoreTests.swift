@@ -39,6 +39,22 @@ import SQLite3
     precondition(doc.analysis.tasks.first { $0.ownerID == "lin" }?.deadline == "周三")
     precondition(doc.analysis.minutes.contains { $0.category == "决定" && $0.detail.contains("电脑端") })
     precondition(doc.analysis.disputes.first?.category == "明确意见冲突")
+    var sample = doc
+    sample.analysis.chapters.reverse()
+    let report = VTMinutesReport(sample)
+    precondition(report.topics.map(\.title) == ["试点范围与分歧", "验证与验收安排"])
+    precondition(report.topics[0].range == "00:00 – 01:21")
+    precondition(report.topics.map { $0.rows.count } == [2, 1])
+    precondition(report.topics.flatMap(\.rows) == doc.analysis.minutes)
+    sample.timing = "sequence"
+    sample.analysis.chapters.removeAll()
+    let imported = VTMinutesReport(sample)
+    precondition(imported.topics.first?.range == "第1段 – 第2段" && imported.duration == nil)
+    precondition(imported.topics.flatMap(\.rows) == doc.analysis.minutes)
+    sample.analysis.chapters = [doc.analysis.chapters[0]]
+    precondition(VTMinutesReport(sample).topics.flatMap(\.rows) == doc.analysis.minutes)
+    sample.utterances = []
+    precondition(VTMinutesReport(sample).topics.allSatisfy { $0.range.isEmpty })
     var repo: VTRepository? = try VTRepository(root: temp)
     try repo!.save(doc)
     doc.completed.insert(doc.analysis.tasks[0].id)
@@ -50,6 +66,14 @@ import SQLite3
     precondition(reopened == doc && reopened.completed.count == 1 && history.count == 1)
     let layout = VTLayout.make(reopened.analysis.graph)
     precondition(layout.items.count == 9)
+    precondition(layout.items.first?.id == reopened.analysis.graph.nodes.first?.id)
+    precondition(zip(layout.items, layout.items.dropFirst()).allSatisfy { $0.y + $0.height <= $1.y })
+    precondition(layout.width <= 850)
+    var shared = reopened.analysis.graph
+    shared.edges.append(VTEdge(from: shared.nodes[1].id, to: shared.nodes[3].id, relation: "共同依据"))
+    let linked = VTLayout.make(shared)
+    precondition(Set(linked.items.map(\.id)).count == 9 && linked.items.count == 9)
+    precondition(linked.svg(reopened).contains("共同依据"))
     for (i, a) in layout.items.enumerated() {
       for b in layout.items.dropFirst(i + 1) {
         precondition(
@@ -57,6 +81,20 @@ import SQLite3
             && a.y + a.height > b.y), "节点不能重叠")
       }
     }
+    var paired = reopened.analysis.graph
+    let secondReason = VTNode(id: "reason2", kind: .reason, title: "验证顺序", detail: "先验证同步，再确定日期。",
+      speakerID: nil, sourceIDs: ["u4"])
+    paired.nodes.append(secondReason)
+    paired.edges.append(VTEdge(from: paired.nodes[2].id, to: secondReason.id, relation: "说明"))
+    let columns = VTLayout.make(paired).items
+    precondition(columns[3].y == columns[4].y && columns[3].x + columns[3].width <= columns[4].x)
+    let single = VTLayout.make(paired, width: 500).items
+    precondition(single[3].y + single[3].height <= single[4].y)
+    var narrow = reopened.analysis.graph
+    narrow.nodes[1].detail = String(repeating: "这个问题稍后确认。", count: 18)
+    let compact = VTLayout.make(narrow, width: 500)
+    precondition(compact.items.allSatisfy { $0.x + $0.width <= 500 })
+    precondition(compact.items[1].lines.joined().hasSuffix(narrow.nodes[1].detail))
     let svg = layout.svg(reopened)
     precondition(svg.contains("<path") && svg.contains("首轮仅覆盖电脑端") && svg.contains("反对扩大范围"))
     try svg.write(to: temp.appendingPathComponent("graph.svg"), atomically: true, encoding: .utf8)

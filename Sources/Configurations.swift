@@ -73,12 +73,14 @@ struct SettingsFile: Codable, Equatable {
  var texts:[TextProfile]
  var speechID:String
  var textID:String
+ // 旧存档没有此字段，仍使用原来的独立整理服务。
+ var sharedBailian:Bool?=nil
  var activeSpeech:SpeechProfile {speech.first{$0.id==speechID} ?? speech[0]}
  var activeText:TextProfile {texts.first{$0.id==textID} ?? texts[0]}
  static func digest(_ s:String)->String {SHA256.hash(data:Data(s.utf8)).map{String(format:"%02x",$0)}.joined()}
  static func fresh()->Self {
   let s=SpeechProfile();let t=TextProfile()
-  return Self(speech:[s],texts:[t],speechID:s.id,textID:t.id)
+  return Self(speech:[s],texts:[t],speechID:s.id,textID:t.id,sharedBailian:true)
  }
  static func load(_ defaults:UserDefaults)->Self {
   if let data=defaults.data(forKey:"modelSettingsV1"),let saved=try? JSONDecoder().decode(Self.self,from:data),!saved.speech.isEmpty,!saved.texts.isEmpty{return saved}

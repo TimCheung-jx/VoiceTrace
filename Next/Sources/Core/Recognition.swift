@@ -14,13 +14,32 @@ struct VTRecognitionHealth: Equatable {
   var detail = ""
   var connectedAt: Date?
   var lastResult: Date?
+  var lastFinal: Date?
   var lastVoice: Date?
+  var voiceSince: Date?
   var attempt = 0
+  /// 只有近期确实检测到声音才判定掉线，避免把正常静默误判为连接失效。
+  private func hasRecentVoice(at now: Date) -> Bool {
+    guard let voice = lastVoice else { return false }
+    return now.timeIntervalSince(voice) < 8
+  }
+  // 长静默后的首次开口从头计时，已有回字时从更晚的时间点算起。
+  private func startPoint(_ last: Date?, _ connected: Date) -> Date {
+    max(last ?? connected, voiceSince ?? connected)
+  }
+  /// 有声音但连续30秒没有任何回字：连接可能已静默失效。
   func stalled(at now: Date) -> Bool {
-    guard phase == .live, let base = lastResult ?? connectedAt, let voice = lastVoice else {
+    guard phase == .live, let connected = connectedAt, hasRecentVoice(at: now) else {
       return false
     }
-    return now.timeIntervalSince(base) >= 30 && now.timeIntervalSince(voice) < 4
+    return now.timeIntervalSince(startPoint(lastResult, connected)) >= 30
+  }
+  /// 只收到中间结果、长时间没有整句：服务端断句或结果流可能已卡住。
+  func stalledWithoutFinal(at now: Date) -> Bool {
+    guard phase == .live, let connected = connectedAt, hasRecentVoice(at: now) else {
+      return false
+    }
+    return now.timeIntervalSince(startPoint(lastFinal, connected)) >= 120
   }
 }
 struct VTDraft: Codable, Identifiable, Equatable {

@@ -3,9 +3,13 @@ import Foundation
 
 enum VTError: LocalizedError {
   case message(String)
+  case invalidOutput(String)
+  case truncated
   var errorDescription: String? {
-    if case .message(let s) = self { return s }
-    return nil
+    switch self {
+    case .message(let text), .invalidOutput(let text): return text
+    case .truncated: return "模型输出被截断，请缩短片段或调整模型"
+    }
   }
 }
 func vtCanonical<T: Encodable>(_ value: T) throws -> Data {

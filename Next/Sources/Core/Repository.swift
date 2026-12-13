@@ -5,8 +5,13 @@ import SQLite3
 final class VTRepository {
   private var db: OpaquePointer?
   let root: URL
-  init(root: URL) throws {
+  init(root: URL, readOnly: Bool = false) throws {
     self.root = root
+    if readOnly {
+      guard sqlite3_open_v2(root.appendingPathComponent("workspace.sqlite").path, &db,
+        SQLITE_OPEN_READONLY, nil) == SQLITE_OK else { throw VTError.message("本地资料库不可读") }
+      return
+    }
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
     guard sqlite3_open(root.appendingPathComponent("workspace.sqlite").path, &db) == SQLITE_OK
@@ -43,7 +48,10 @@ final class VTRepository {
     }
   }
   func save(_ doc: VTDocument, reason: String? = nil) throws {
-    let payload = try JSONEncoder().encode(doc)
+    // 整理缓存只用于本次运行加速，不随每条新原文反复写盘；长会议下可显著减小保存体积。
+    var stored = doc
+    stored.cache = [:]
+    let payload = try JSONEncoder().encode(stored)
     try exec("BEGIN IMMEDIATE")
     do {
       if let reason = reason, var old = try load(doc.id) {

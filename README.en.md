@@ -57,13 +57,15 @@ The current app lives in [`Next/`](Next/README.md). The default build excludes t
 
 ### Provider setup
 
-Open VoiceTrace Settings and configure speech and text profiles separately using your own region, Workspace ID, endpoint, model and API key. Never put real credentials in source code or Git.
+New installations default to one Alibaba Cloud Model Studio API key. In Settings, select the region and enter the Workspace ID and a key authorized for the speech models and Qwen-Plus. VoiceTrace builds the text endpoint from the workspace and region. Existing configurations keep their original routing. You can switch back to independent profiles at any time. Never put real credentials in source code or Git.
+
+Test Connection checks the speech handshake, validates minutes and graph output from a fictional meeting, and tests Q&A separately. It may incur provider charges. It does not record audio, send an existing meeting or save settings. Click Save Settings to apply the configuration.
 
 | Purpose | Adapted interfaces |
 | --- | --- |
 | Live speech | Alibaba Cloud Model Studio Fun-ASR-Realtime and versioned variants; Beijing / Singapore |
 | Post-meeting transcription | `fun-asr`, `paraformer-v2`, `qwen-audio-3.0-asr-flash-filetrans` |
-| Meeting analysis and questions | Official DeepSeek or HTTPS Chat Completions-compatible endpoints; multiple saved profiles |
+| Meeting analysis and questions | Qwen-Plus with the shared key, or separate DeepSeek and HTTPS Chat Completions-compatible profiles |
 
 Availability, permissions and fees depend on the provider. Speech currently supports the Alibaba protocol only; **Doubao is not yet integrated**. Changing a model name alone does not change protocols. Speech and text may use the same provider only when both interfaces are supported.
 
@@ -90,7 +92,7 @@ See [Security & privacy](SECURITY.md).
 Offline core tests, simulated recording/speech and workspace flows, synthetic PCM conversion, reopened Word/PDF content checks, universal builds and signature checks have passed. Screenshots come from isolated clean instances parsing fictional provider responses, saving and reopening the results; **they do not demonstrate live cloud recognition**.
 
 - Captures the default microphone, not system audio.
-- Speech retries up to three times automatically, with manual reconnection available, while local recording continues. Missing passages require manual post-meeting transcription; there is no automatic backfill.
+- Speech retries up to three consecutive times automatically, with the budget reset after text resumes; manual reconnection is available while local recording continues. Missing passages require manual post-meeting transcription; there is no automatic backfill.
 - Post-meeting speech depends on provider temporary-upload capability; the two-hour / 300 MB per-segment limit and cross-segment speaker review still apply.
 - Questions currently use at most 30,000 characters of source excerpts and are not exhaustive full-text searches. AI may omit or misinterpret details. Review important decisions, citations and tasks against the source.
 - Physical microphones, Bluetooth/headphone changes, long recordings, cloud latency and content quality still need device/provider trials. Simulations do not establish those results or constitute independent certification.

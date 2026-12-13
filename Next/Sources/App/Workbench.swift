@@ -497,8 +497,7 @@ struct VTWorkbench: View {
           Text(doc.created.formatted(.dateTime.month(.twoDigits).day(.twoDigits).hour().minute()))
         }.width(125)
         TableColumn("原文") { doc in Text("\(doc.utterances.count) 段") }.width(65)
-        TableColumn("录音") { doc in Text(vtTime(doc.audio.reduce(0, { $0 + $1.duration }))) }.width(
-          75)
+        TableColumn("录音") { doc in Text(vtTime(doc.recordedDuration)) }.width(75)
       }
       Text("勾选会议后批量删除；点击铅笔重命名，点击名称打开会议。最近删除中的资料可以恢复。").font(.caption).foregroundStyle(.secondary)
     }.padding(24)
@@ -508,9 +507,15 @@ struct VTWorkbench: View {
       VStack(alignment: .leading, spacing: 22) {
         Text("会议总览").font(.system(size: 25, weight: .semibold))
         HStack(spacing: 12) {
-          metric("录音时长", vtTime(w.document.audio.reduce(0) { $0 + $1.duration }), "waveform", VTStyle.accent)
+          metric("录音时长", vtTime(w.document.recordedDuration), "waveform", VTStyle.accent)
           metric("原文段数", String(w.document.utterances.count), "text.alignleft", VTStyle.mint)
           metric("已区分声音", String(w.document.speakers.count), "person.2", .orange)
+        }
+        if w.document.audio.isEmpty, w.document.capture.hasPrefix("异常中断"),
+          !w.document.utterances.isEmpty
+        {
+          Text("这次录音异常中断，语音文件没有完整保存；时长按识别时间轴显示。")
+            .font(.caption).foregroundStyle(.secondary)
         }
         if w.document.utterances.isEmpty {
           HStack {

@@ -223,6 +223,7 @@ import Foundation
     try await checkRecorderRecovery(root)
     try await checkCredentialRetry(root)
     try await checkCredentialWaiting(root)
+    checkInterruptedDuration()
     try await checkLateStart(root)
     try await checkAnalysisRetry(response)
     try await checkEmptyTranscription()
@@ -518,6 +519,22 @@ final class FakeLocalCapture: VTLocalCapture {
   try socket.event("task-finished", id: id)
   try await eventually { recorder.state == .ended }
   print("PASS: 读取凭据失败后手动重连重新读取，录音持续，时间轴保持正确。")
+}
+
+@MainActor func checkInterruptedDuration() {
+  var doc = VTDocument()
+  doc.capture = "异常中断，待核对"
+  doc.utterances = [
+    VTUtterance(id: UUID().uuidString, start: 3, end: 72, speakerID: nil, text: "虚构一"),
+    VTUtterance(id: UUID().uuidString, start: 80, end: 238, speakerID: nil, text: "虚构二"),
+  ]
+  precondition(doc.recordedDuration == 238)
+  doc.audio = [VTAudio(path: "a", offset: 0, duration: 152)]
+  precondition(doc.recordedDuration == 152)
+  doc.capture = "已导入"
+  doc.audio = []
+  precondition(doc.recordedDuration == 0)
+  print("PASS: 异常中断会议按识别时间轴显示时长；有音频时以音频为准；导入稿不冒充录音。")
 }
 
 @MainActor func checkCredentialWaiting(_ root: URL) async throws {

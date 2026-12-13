@@ -7,7 +7,7 @@ extension VTDocument {
   }
   var overviewText: String {
     let summary =
-      "录音时长：" + vtTime(audio.reduce(0) { $0 + $1.duration })
+      "录音时长：" + vtTime(recordedDuration)
       + "\n原文：\(utterances.count)段；已区分声音：\(speakers.count)位"
     let highlights = analysis.minutes.prefix(3).map {
       "## " + $0.category + " · " + $0.title + "\n" + $0.detail

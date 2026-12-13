@@ -408,18 +408,21 @@ struct VTWorkbench: View {
       } else if w.page == "行动" {
         tasks
       } else if w.page == "笔记" {
-        VStack(alignment: .leading, spacing: 12) {
-          Text("会议笔记").font(.title2.weight(.semibold))
-          Text("在下方输入笔记，内容自动保存。AI 整理不会改写此处。").font(.callout).foregroundStyle(.secondary)
-          VTNotesEditor(text: $w.document.notes, save: { w.save() })
-            .id(w.document.id)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-            .overlay {
-              RoundedRectangle(cornerRadius: 8).stroke(VTStyle.accent.opacity(0.5), lineWidth: 1)
-                .allowsHitTesting(false)
-            }
-        }.padding(24)
+        GeometryReader { geo in
+          VStack(alignment: .leading, spacing: 12) {
+            Text("会议笔记").font(.title2.weight(.semibold))
+            Text("在下方输入笔记，内容自动保存。AI 整理不会改写此处。").font(.callout).foregroundStyle(.secondary)
+            VTNotesEditor(text: $w.document.notes, save: { w.save() })
+              .id(w.document.id)
+              .frame(maxWidth: .infinity)
+              .frame(height: max(200, geo.size.height - 126))
+              .clipShape(RoundedRectangle(cornerRadius: 8))
+              .overlay {
+                RoundedRectangle(cornerRadius: 8).stroke(VTStyle.accent.opacity(0.5), lineWidth: 1)
+                  .allowsHitTesting(false)
+              }
+          }.padding(24)
+        }
       } else if w.page == "会议纪要" {
         minutes
       } else {

@@ -36,3 +36,5 @@ swiftc "${common[@]}" "$testDir/Styles.swift" "$testDir/DesignTests.swift" -fram
 ./Next/test-workspace.command
 ./Next/test-audio.command
 ./Next/test-export.command
+
+./Next/test-agent.command

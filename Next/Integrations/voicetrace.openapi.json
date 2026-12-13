@@ -1,0 +1,158 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "VoiceTrace Meeting",
+    "version": "1.0.0"
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:48327"
+    }
+  ],
+  "security": [
+    {
+      "meetingKey": []
+    }
+  ],
+  "components": {
+    "securitySchemes": {
+      "meetingKey": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    }
+  },
+  "paths": {
+    "/v1/meeting/transcript": {
+      "get": {
+        "operationId": "read_transcript",
+        "summary": "读取原文",
+        "description": "每页最多 100 段。将返回的 next_offset 作为下次 offset，直到值为 null。",
+        "responses": {
+          "200": {
+            "description": "已获授权的会议数据",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "meeting_id": {
+                      "type": "string"
+                    },
+                    "title": {
+                      "type": "string"
+                    },
+                    "resource": {
+                      "type": "string"
+                    }
+                  },
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Key 无效或已撤销"
+          },
+          "403": {
+            "description": "此 Key 未授权该资源"
+          },
+          "404": {
+            "description": "会议已删除或不可用"
+          }
+        },
+        "parameters": [
+          {
+            "in": "query",
+            "name": "offset",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0
+            }
+          }
+        ]
+      }
+    },
+    "/v1/meeting/minutes": {
+      "get": {
+        "operationId": "read_minutes",
+        "summary": "读取会议纪要",
+        "description": "返回纪要要点 items、章节 chapters 和生成状态 status。",
+        "responses": {
+          "200": {
+            "description": "已获授权的会议数据",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "meeting_id": {
+                      "type": "string"
+                    },
+                    "title": {
+                      "type": "string"
+                    },
+                    "resource": {
+                      "type": "string"
+                    }
+                  },
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Key 无效或已撤销"
+          },
+          "403": {
+            "description": "此 Key 未授权该资源"
+          },
+          "404": {
+            "description": "会议已删除或不可用"
+          }
+        }
+      }
+    },
+    "/v1/meeting/mindmap": {
+      "get": {
+        "operationId": "read_mindmap",
+        "summary": "读取会议思维导图",
+        "description": "返回 graph.nodes、graph.edges、相关发言人和生成状态。",
+        "responses": {
+          "200": {
+            "description": "已获授权的会议数据",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "meeting_id": {
+                      "type": "string"
+                    },
+                    "title": {
+                      "type": "string"
+                    },
+                    "resource": {
+                      "type": "string"
+                    }
+                  },
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Key 无效或已撤销"
+          },
+          "403": {
+            "description": "此 Key 未授权该资源"
+          },
+          "404": {
+            "description": "会议已删除或不可用"
+          }
+        }
+      }
+    }
+  }
+}

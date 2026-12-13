@@ -16,7 +16,7 @@ for side in 16 32 128 256 512; do
  sips -z "$doubled" "$doubled" "$stage/icon.png" --out "$stage/VoiceTrace.iconset/icon_${side}x${side}@2x.png" >/dev/null
 done
 python3 Next/Tools/package_icon.py "$stage/VoiceTrace.iconset" "$stage/$appName/Contents/Resources/VoiceTracePurple.icns"
-cp Next/Fixtures/response.json "$stage/$appName/Contents/Resources/"
+cp Next/Fixtures/response.json Next/Integrations/* "$stage/$appName/Contents/Resources/"
 /usr/bin/python3 - "$stage/$appName/Contents/Info.plist" "$bundleID" <<'PY'
 import plistlib,sys
 with open(sys.argv[1],'wb') as f:

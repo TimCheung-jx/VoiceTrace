@@ -222,6 +222,7 @@ import Foundation
     print("PASS: 提交后立即清空输入，连续问答保留及重开，回答不覆盖下一条草稿；未定稿提示关闭后原文保留。")
     try await checkRecorderRecovery(root)
     try await checkCredentialRetry(root)
+    try await checkCredentialWaiting(root)
     try await checkLateStart(root)
     try await checkAnalysisRetry(response)
     try await checkEmptyTranscription()
@@ -517,6 +518,32 @@ final class FakeLocalCapture: VTLocalCapture {
   try socket.event("task-finished", id: id)
   try await eventually { recorder.state == .ended }
   print("PASS: 读取凭据失败后手动重连重新读取，录音持续，时间轴保持正确。")
+}
+
+@MainActor func checkCredentialWaiting(_ root: URL) async throws {
+  let capture = FakeLocalCapture()
+  let socket = FakeSpeechSocket()
+  var reads = 0
+  let recorder = VTRecorder(
+    permission: { true }, makeCapture: { capture }, makeSocket: { _ in socket })
+  var profile = SpeechProfile()
+  profile.workspace = "fictional-workspace"
+  try await recorder.start(folder: root, offset: 0, profile: profile, keyProvider: {
+    reads += 1
+    if reads == 1 { try? await Task.sleep(nanoseconds: 60_000_000_000) }
+    return reads == 1 ? "" : "fictional-only"
+  })
+  precondition(recorder.health.phase == .credentials)
+  try await Task.sleep(nanoseconds: 6_500_000_000)
+  precondition(recorder.health.phase == .credentials)
+  precondition(recorder.health.detail.contains("钥匙串"), recorder.health.detail)
+  precondition(recorder.trace.events.contains { $0.stage == "credentials_waiting" })
+  recorder.reconnect()
+  try await eventually { !socket.sent.isEmpty && reads == 2 }
+  try recorder.stop()
+  try socket.event("task-finished", id: recorder.sessionID)
+  try await eventually { recorder.state == .ended }
+  print("PASS: 钥匙串读取长时间无响应时给出授权提示，重新连接可再次读取并恢复识别。")
 }
 
 @MainActor func checkLateStart(_ root: URL) async throws {

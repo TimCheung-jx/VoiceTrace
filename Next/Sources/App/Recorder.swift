@@ -91,6 +91,7 @@ extension VTSpeechSocket {
   private var audio: VTLocalCapture?
   private var keyProvider: (() async -> String)?
   private var credentialsTask: Task<Void, Never>?
+  private var credentialsWatchdog: Task<Void, Never>?
   private var bufferedStart: (AsyncStream<Data>, String, Double)?
   private(set) var trace = VTStartupTrace()
   var onTrace: (VTStartupTrace) -> Void = { _ in }
@@ -266,18 +267,29 @@ extension VTSpeechSocket {
   private func loadCredentials() {
     guard let keyProvider = keyProvider else { return }
     let expectedCapture = captureID
+    credentialsWatchdog?.cancel()
     publish(.credentials, "本地录音继续，正在读取识别服务凭据…")
     credentialsTask = Task {
       let secret = await keyProvider()
       guard !Task.isCancelled, self.captureID == expectedCapture, self.state == .recording else {
         return
       }
+      self.credentialsWatchdog?.cancel()
       self.key = secret
       if !secret.isEmpty {
         self.keyProvider = nil
         self.record("credentials_ready")
       }
       self.connect()
+    }
+    // 钥匙串在等待用户授权时会阻塞读取；给出可操作的提示并允许手动重试。
+    credentialsWatchdog = Task {
+      try? await Task.sleep(nanoseconds: 6_000_000_000)
+      guard !Task.isCancelled, self.captureID == expectedCapture, self.state == .recording,
+        self.health.phase == .credentials else { return }
+      self.record("credentials_waiting")
+      self.publish(
+        .credentials, "仍在等待系统钥匙串授权：请查看屏幕上的钥匙串弹窗，或点「重新连接识别」重试")
     }
   }
   private func publish(_ phase: VTRecognitionHealth.Phase, _ detail: String) {
@@ -488,12 +500,20 @@ extension VTSpeechSocket {
     }
   }
   func reconnect() {
-    guard state == .recording, health.phase != .credentials else { return }
+    guard state == .recording else { return }
     retryTask?.cancel()
     preserveDraft()
     closeSocket()
     retryCount = 0
-    if key.isEmpty { loadCredentials() } else { connect() }
+    if health.phase == .credentials {
+      credentialsTask?.cancel()
+      credentialsWatchdog?.cancel()
+      loadCredentials()
+    } else if key.isEmpty {
+      loadCredentials()
+    } else {
+      connect()
+    }
   }
   private func preserveDraft() {
     if !latestPartial.isEmpty {
@@ -524,6 +544,7 @@ extension VTSpeechSocket {
     guard state == .recording else { return }
     retryTask?.cancel()
     credentialsTask?.cancel()
+    credentialsWatchdog?.cancel()
     keyProvider = nil
     pingTask?.cancel()
     bufferedStart = nil

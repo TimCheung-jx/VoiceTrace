@@ -18,7 +18,7 @@ struct VTRecognitionBar: View {
         }
         Spacer()
         Button("重新连接识别") { w.recorder.reconnect() }.disabled(
-          w.recognition.phase == .connecting || w.recognition.phase == .credentials || w.preparing)
+          w.recognition.phase == .connecting || w.preparing)
       }.font(.system(size: 11)).foregroundStyle(.secondary)
     }.padding(.horizontal, 24).padding(.vertical, 8).background(Color.white.opacity(0.018))
   }

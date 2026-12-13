@@ -531,10 +531,12 @@ final class FakeLocalCapture: VTLocalCapture {
   precondition(doc.recordedDuration == 238)
   doc.audio = [VTAudio(path: "a", offset: 0, duration: 152)]
   precondition(doc.recordedDuration == 152)
+  doc.audio.append(VTAudio(path: "b", offset: 238, duration: 60))
+  precondition(doc.recordedDuration == 298)
   doc.capture = "已导入"
   doc.audio = []
   precondition(doc.recordedDuration == 0)
-  print("PASS: 异常中断会议按识别时间轴显示时长；有音频时以音频为准；导入稿不冒充录音。")
+  print("PASS: 异常中断会话按识别时间轴显示时长；有音频时以最晚结束点为准；续录后时长连续；导入稿不冒充录音。")
 }
 
 @MainActor func checkCredentialWaiting(_ root: URL) async throws {

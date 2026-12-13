@@ -372,7 +372,7 @@ import SwiftUI
       let account = settings.activeSpeech.keyAccount
       let loader = credentialReader
       try await recorder.start(
-        folder: folder, offset: document.audio.reduce(0, { $0 + $1.duration }),
+        folder: folder, offset: document.recordedDuration,
         profile: settings.activeSpeech, keyProvider: { await loader(account) })
       if page != "笔记" { page = "原文" }
       loop?.cancel()

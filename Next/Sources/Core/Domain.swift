@@ -161,10 +161,10 @@ struct VTDocument: Codable, Identifiable, Equatable {
   var protected: Set<String> = []
   var capture = "未开始"
 
-  /// 时长以实际保存的音频为准；异常中断没有音频记录时，按识别时间轴兜底。
+  /// 时长以实际保存的音频为准（取最晚结束点，续录后仍然正确）；异常中断没有音频记录时，按识别时间轴兜底。
   var recordedDuration: Double {
-    let total = audio.reduce(0) { $0 + $1.duration }
-    if total > 0 { return total }
+    let saved = audio.map { $0.offset + $0.duration }.max() ?? 0
+    if saved > 0 { return saved }
     return capture.hasPrefix("异常中断") ? (utterances.last?.end ?? 0) : 0
   }
   var importID: String?

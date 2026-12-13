@@ -39,17 +39,11 @@ struct VTVoiceRing: View {
   let level: Float
   let activity: VTVoiceActivity
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @Environment(\.displayScale) private var displayScale
-  private static let spectrum = Gradient(colors: [
-    Color(red: 1, green: 0.18, blue: 0.60), Color(red: 0.69, green: 0.19, blue: 1),
-    Color(red: 0.21, green: 0.49, blue: 1), Color(red: 0, green: 0.91, blue: 1),
-    Color(red: 0.12, green: 1, blue: 0.67), Color(red: 1, green: 0.79, blue: 0.13),
-    Color(red: 1, green: 0.32, blue: 0.20), Color(red: 1, green: 0.18, blue: 0.60)
+  private let spectrum = Gradient(colors: [
+    Color(red: 0.80, green: 0.66, blue: 1), Color(red: 0.41, green: 0.78, blue: 1),
+    Color(red: 0.51, green: 0.92, blue: 0.79), Color(red: 0.98, green: 0.83, blue: 0.60),
+    Color(red: 0.80, green: 0.66, blue: 1)
   ])
-  private static let samples = (0..<240).map { index in
-    let angle = Double(index) * .pi / 120
-    return (angle: angle, x: cos(angle), y: sin(angle))
-  }
   var body: some View {
     let active = activity != .paused && !reduceMotion
     TimelineView(.animation(minimumInterval: activity == .ready ? 1.0 / 12 : 1.0 / 24, paused: !active)) { tick in
@@ -58,38 +52,38 @@ struct VTVoiceRing: View {
         let center = CGPoint(x: size.width / 2, y: size.height / 2)
         let phase = active ? tick.date.timeIntervalSinceReferenceDate * activity.speed : 0
         let amplitude = activity == .listening && !reduceMotion ? min(1, max(0, Double(level))) : 0
-        // 纹路按屏幕像素等距排布：小窗与低倍屏少画几圈，避免糊成一片。
-        let rings = max(8, min(34, Int(radius * 0.46 * displayScale / 2.4)))
-        let ink = GraphicsContext.Shading.conicGradient(Self.spectrum, center: center)
-        let sway = 0.052 + 0.048 * amplitude
-        var contours = Array(repeating: Path(), count: rings)
-        for (index, sample) in Self.samples.enumerated() {
-          let t = sample.angle
-          // 三瓣波纹叠加在同一个环形基座上，各圈保持平行，不会疏密不均。
-          let shape = 1 + sway * sin(3 * t + phase)
-            + 0.020 * sin(3 * t - phase * 0.58 + 1.25)
-            + 0.008 * sin(9 * t + phase * 1.15 + 2.1)
-          for i in contours.indices {
-            let u = Double(i) / Double(rings - 1)
-            let r = radius * (0.42 + 0.48 * u) * shape
-            let point = CGPoint(x: center.x + sample.x * r, y: center.y + sample.y * r)
-            if index == 0 { contours[i].move(to: point) } else { contours[i].addLine(to: point) }
+        func contour(_ base: Double, _ ripple: Double, _ shift: Double) -> Path {
+          var path = Path()
+          for i in 0..<120 {
+            let t = Double(i) * .pi / 60
+            let wave = 0.62 * sin(3*t + phase + shift) + 0.38 * sin(5*t - phase*0.7 + shift)
+            let r = radius * (base + ripple * wave)
+            let point = CGPoint(x: center.x + cos(t)*r, y: center.y + sin(t)*r)
+            if i == 0 { path.move(to: point) } else { path.addLine(to: point) }
           }
+          path.closeSubpath()
+          return path
         }
-        for i in contours.indices {
-          contours[i].closeSubpath()
-          let accent = i.isMultiple(of: 6) || i == rings - 1
-          let width = max(1 / displayScale, accent ? 0.9 : 0.55)
-          ctx.stroke(contours[i], with: ink, lineWidth: width)
+        let ink = GraphicsContext.Shading.conicGradient(spectrum, center: center)
+        var haze = ctx
+        haze.opacity = 0.26
+        haze.addFilter(.blur(radius: radius*0.085))
+        haze.stroke(contour(0.72, 0.15, 1), with: ink, lineWidth: radius*0.16)
+        for shell in 0..<4 {
+          let k = Double(shell)
+          var veil = contour(0.77 + k*0.018, 0.08 + amplitude*0.11, k*0.75)
+          veil.addPath(contour(0.57 + k*0.015, 0.075, k*0.5 + 0.8))
+          var layer = ctx
+          layer.opacity = 0.17 + k*0.055
+          layer.fill(veil, with: ink, style: FillStyle(eoFill: true))
         }
+        var band = contour(0.79, 0.095 + amplitude*0.12, 0)
+        band.addPath(contour(0.62, 0.052 + amplitude*0.06, 0.6))
+        ctx.fill(band, with: ink, style: FillStyle(eoFill: true))
+        ctx.stroke(contour(0.79, 0.095 + amplitude*0.12, 0), with: .color(.white.opacity(0.45)), lineWidth: 0.75)
       }
-    }.overlay {
-      GeometryReader { proxy in
-        Image(systemName: activity == .listening ? "waveform" : activity == .paused ? "pause.fill" : "sparkles")
-          .font(.system(size: min(24, proxy.size.width * 0.24), weight: .medium)).foregroundStyle(.white)
-          .frame(maxWidth: .infinity, maxHeight: .infinity)
-      }
-    }
+    }.overlay { Image(systemName: activity == .listening ? "waveform" : activity == .paused ? "pause.fill" : "sparkles")
+      .font(.system(size: 24, weight: .medium)).foregroundStyle(.white) }
       .accessibilityHidden(true)
   }
 }

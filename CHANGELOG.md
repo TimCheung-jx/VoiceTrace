@@ -6,7 +6,7 @@
 
 ### 中文
 
-- 全新深色工作台与居中动态声纹：等距多圈细纹配高饱和色谱，录音时随音量流动、处理中切换节奏；原文与笔记页使用紧凑声纹，点击声纹进入问答。
+- 全新深色工作台与居中动态声纹：半透明流动丝带环，录音时随音量起伏、处理中切换节奏；原文与笔记页使用紧凑声纹，点击声纹进入问答。
 - 会议纪要改为可视化文档，可滚动阅读并记忆所选配色，PDF 采用同一套版式；观点图改为分层布局，兄弟理由并排，窄窗口自动折行。
 - “设置与服务”默认阿里云百炼单 Key 模式：一个 Key 供实时识别、Qwen-Plus 整理与问答共用，整理地址按地域和业务空间生成，可随时切回独立配置。“测试连接”只做握手与虚构会议验证，不保存设置、不发送已有会议。
 - 个人 Agent 只读接入：每场会议独立 Key，支持本机 HTTP 与 stdio MCP，按授权分页读取原文、纪要与观点图，可单独撤销；随包提供 OpenAPI 描述和接入说明。
@@ -15,7 +15,7 @@
 
 ### English
 
-- New dark workbench with a centered live voice ring: evenly spaced fine contours in a saturated spectrum, driven by microphone level with a faster rhythm while processing; compact rings on transcript and notes pages open Q&A on click.
+- New dark workbench with a centered live voice ring: a translucent flowing ribbon driven by microphone level, with a faster rhythm while processing; compact rings on transcript and notes pages open Q&A on click.
 - Minutes became a scrollable visual document with remembered palettes and a matching PDF layout; the opinion graph now places layers, puts sibling reasons side by side and wraps in narrow windows.
 - Settings default to one Alibaba Cloud Model Studio key shared by live speech, Qwen-Plus minutes and Q&A, with the text endpoint derived from region and workspace; independent profiles remain available. Test Connection only checks the handshake and a fictional meeting, saving no settings and sending no existing meeting.
 - Read-only personal agent access with a key per meeting, local HTTP and stdio MCP, paged transcript, minutes and mind map reads, individual revocation, plus a bundled OpenAPI description and setup guide.

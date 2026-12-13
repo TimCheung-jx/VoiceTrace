@@ -4,13 +4,13 @@
 
 [简体中文](README.md) · [MIT License](LICENSE) · [Changelog](CHANGELOG.md) · [Security & privacy](SECURITY.md)
 
-![VoiceTrace 0.13.1 overview with fictional meeting data](docs/images/workspace.png)
+![VoiceTrace 0.14.0 workbench with a fictional meeting recording: centered voice ring and live status](docs/images/workspace.jpg)
 
 ## Overview
 
 VoiceTrace uses SwiftUI, AppKit and system audio APIs. Meeting data stays in a local library; live Mandarin recognition and meeting analysis use cloud APIs configured by the user. No local language model is required.
 
-The current release is **0.13.1, a testing release**, for Intel and Apple Silicon Macs. The public source and clean build contain no author's API keys, Workspace IDs, private profiles or real meeting data. All screenshots and test inputs are fictional.
+The current release is **0.14.0, a testing release**, for Intel and Apple Silicon Macs. The public source and clean build contain no author's API keys, Workspace IDs, private profiles or real meeting data. All screenshots and test inputs are fictional.
 
 ## Features
 
@@ -24,11 +24,11 @@ The current release is **0.13.1, a testing release**, for Intel and Apple Silico
 - **Copy, download and share:** persistent controls on the main pages; Word / PDF / Markdown / TXT for text and PNG / SVG for graphs. Choose a service in the macOS share picker, or download and attach the file in WeChat or DingTalk.
 - **Recovery and diagnostics:** bounded speech reconnection while local recording continues; collapsed and dismissible unfinished-draft notices without deleting text; interrupted recording recovery and content-free startup diagnostics.
 
-![Opinion graph with fictional speakers and source relationships](docs/images/opinion-graph.png)
+![Opinion graph with fictional speakers and source relationships](docs/images/opinion-graph.jpg)
 
-![Structured minutes with fictional decisions and open questions](docs/images/minutes.png)
+![Structured minutes with fictional decisions and open questions](docs/images/minutes.jpg)
 
-![Continuous conversation with fictional answers and an empty composer](docs/images/chat.png)
+![Continuous conversation with fictional answers and an empty composer](docs/images/chat.jpg)
 
 ## Build and use
 
@@ -47,8 +47,8 @@ From the repository root:
 Outputs:
 
 ```text
-outputs/VoiceTrace-0.13.1-clean/声迹VoiceTrace Clean.app
-outputs/VoiceTrace-0.13.1-clean.zip
+outputs/VoiceTrace-0.14.0-clean/声迹VoiceTrace Clean.app
+outputs/VoiceTrace-0.14.0-clean.zip
 ```
 
 Extract the app and place it in Applications. Builds use an ad-hoc local signature and are **not Developer ID notarized**. macOS may require launch and microphone approval. Persistent Keychain authorization across updates is not guaranteed.
@@ -71,9 +71,9 @@ Availability, permissions and fees depend on the provider. Speech currently supp
 
 Flow: configure → create meeting → record → finish → review sources, speakers and outputs → download/share. Use Follow Latest or Jump to Latest for long transcripts. Data & History can copy legacy meetings into the new library while preserving originals.
 
-![Meeting library with fictional records, checkboxes and rename controls](docs/images/meetings.png)
+![Meeting library with fictional records, checkboxes and rename controls](docs/images/meetings.jpg)
 
-![Unfinished drafts collapsed into one notice; fictional transcript](docs/images/drafts.png)
+![Unfinished drafts collapsed into one notice; fictional transcript](docs/images/drafts.jpg)
 
 ## Privacy and data boundaries
 

@@ -4,7 +4,7 @@
 
 Never include real credentials, recordings, transcripts or meeting exports in public issues, pull requests or screenshots. Use fictional or redacted material.
 
-## 当前 0.13.1 / Current 0.13.1
+## 当前 0.14.0 / Current 0.14.0
 
 - 清洁版无预置 API Key、Workspace ID 或个人配置；默认构建和CI使用清洁模式。`PERSONAL_BUILD`仅为可选本机兼容分支，不含真实凭据。
 - API Key 存于 macOS 钥匙串，读取后在当前进程内缓存，不嵌入安装包、源码或诊断。

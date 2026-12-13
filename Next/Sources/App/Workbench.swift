@@ -229,7 +229,7 @@ struct VTWorkbench: View {
       } label: {
         Label("设置与服务", systemImage: "slider.horizontal.3")
       }.buttonStyle(.plain)
-      Text("VoiceTrace  0.13.1").font(.system(size: 10)).foregroundStyle(.secondary)
+      Text("VoiceTrace  0.14.0").font(.system(size: 10)).foregroundStyle(.secondary)
     }.padding(.horizontal, 16).padding(.bottom, 20).background(VTStyle.rail)
   }
   private var voiceActivity: VTVoiceActivity {

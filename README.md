@@ -4,13 +4,13 @@
 
 [English](README.en.md) · [MIT License](LICENSE) · [更新记录](CHANGELOG.md) · [安全与隐私](SECURITY.md)
 
-![声迹VoiceTrace 0.13.1 工作台：虚构会议总览](docs/images/workspace.png)
+![声迹VoiceTrace 0.14.0 工作台：虚构会议录音中，居中声纹与实时识别状态](docs/images/workspace.jpg)
 
 ## 简介
 
 声迹VoiceTrace 使用 SwiftUI、AppKit 与系统音频能力构建。会议资料保存在本机，普通话实时识别与会议整理通过用户配置的云端 API 完成，无需安装本地大模型。
 
-当前版本为 **0.13.1 测试版**，支持 Intel 和 Apple 芯片 Mac。公开源码与清洁版不含作者的 API Key、Workspace ID、私人配置或真实会议资料。截图与测试全部使用虚构内容。
+当前版本为 **0.14.0 测试版**，支持 Intel 和 Apple 芯片 Mac。公开源码与清洁版不含作者的 API Key、Workspace ID、私人配置或真实会议资料。截图与测试全部使用虚构内容。
 
 ## 功能
 
@@ -22,13 +22,13 @@
 - **持续整理与问答**：录音中周期整理及结束后整理可分别关闭；问答支持连续对话，提交后立即清空输入框，聊天记录随会议保存。
 - **会议库**：搜索、逐项重命名、显式勾选、全选、批量移入最近删除及恢复。
 - **复制、下载与分享**：各主要页面提供固定入口，文字支持 Word / PDF / Markdown / TXT，观点图支持 PNG / SVG；通过 macOS 分享面板由用户选择服务，也可下载后拖入微信或钉钉。
-- **恢复与诊断**：识别异常有限重连，同时继续本地录音；未定稿默认收起且可关闭提示，原文保留；支持恢复中断录音及导出仅含技术阶段的启动诊断。
+- **恢复与诊断**：识别异常有限重连，同时继续本地录音；整理与问答遇到断网、超时或限流会自动退避重试两次并写明原因；未定稿默认收起且可关闭提示，原文保留；支持恢复中断录音及导出仅含技术阶段的启动诊断。
 
-![观点图：虚构人物、节点和来源关系](docs/images/opinion-graph.png)
+![观点图：虚构人物、节点和来源关系](docs/images/opinion-graph.jpg)
 
-![会议纪要：虚构决定与待确认事项](docs/images/minutes.png)
+![会议纪要：虚构决定与待确认事项](docs/images/minutes.jpg)
 
-![连续问答：虚构问题与回答，输入框已清空](docs/images/chat.png)
+![连续问答：虚构问题与回答，输入框已清空](docs/images/chat.jpg)
 
 ## 构建与使用
 
@@ -47,8 +47,8 @@
 输出：
 
 ```text
-outputs/VoiceTrace-0.13.1-clean/声迹VoiceTrace Clean.app
-outputs/VoiceTrace-0.13.1-clean.zip
+outputs/VoiceTrace-0.14.0-clean/声迹VoiceTrace Clean.app
+outputs/VoiceTrace-0.14.0-clean.zip
 ```
 
 解压后将应用放入“应用程序”。当前采用本地临时签名，**尚未进行 Developer ID 公证**，系统可能要求批准启动和麦克风访问；跨版本免钥匙串重复授权没有保证。
@@ -71,9 +71,9 @@ outputs/VoiceTrace-0.13.1-clean.zip
 
 使用流程：配置服务 → 新建会议 → 开始录音 → 结束 → 核对原文、发言人与成果 → 下载或分享。长原文可“跟随最新”或“回到最新”。旧版资料可从“资料与历史 → 导入旧版会议资料”复制导入，原件保留。
 
-![会议库：勾选、重命名与批量管理（虚构数据）](docs/images/meetings.png)
+![会议库：勾选、重命名与批量管理（虚构数据）](docs/images/meetings.jpg)
 
-![未定稿默认收起，不占据原文区域（虚构数据）](docs/images/drafts.png)
+![未定稿默认收起，不占据原文区域（虚构数据）](docs/images/drafts.jpg)
 
 ## 隐私与数据边界
 

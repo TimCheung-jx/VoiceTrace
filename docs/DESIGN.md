@@ -1,4 +1,4 @@
-# VoiceTrace 0.13.1 native interface
+# VoiceTrace 0.14.0 native interface
 
 The current application is built from `Next/`. The name visible to users is **声迹VoiceTrace**; the directory name is an internal compatibility detail.
 

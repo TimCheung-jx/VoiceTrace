@@ -505,7 +505,7 @@ import SwiftUI
         for section in sections where !self.document.protected.contains(section.rawValue) {
           self.document.analysis.states[section.rawValue] = VTArtifactState(
             phase: .failed,
-            message: self.analysisFailure(error),
+            message: self.failureMessage(error, subject: "整理"),
             updated: Date(), revision: snapshot.revision)
         }
         self.status = "整理未完成；录音不受影响"
@@ -518,9 +518,12 @@ import SwiftUI
   private func callWithRetry(
     _ chunk: VTDocument, call: @escaping (VTDocument) async throws -> String
   ) async throws -> String {
+    try await retryTransient { try await call(chunk) }
+  }
+  private func retryTransient<T>(_ operation: () async throws -> T) async throws -> T {
     var attempt = 0
     while true {
-      do { return try await call(chunk) } catch {
+      do { return try await operation() } catch {
         try Task.checkCancellation()
         guard Self.isTransient(error), attempt < 2 else { throw error }
         attempt += 1
@@ -540,7 +543,7 @@ import SwiftUI
       NSURLErrorSecureConnectionFailed, NSURLErrorResourceUnavailable,
     ].contains(ns.code)
   }
-  private func analysisFailure(_ error: Error) -> String {
+  private func failureMessage(_ error: Error, subject: String) -> String {
     if let vt = error as? VTError { return vt.localizedDescription }
     let ns = error as NSError
     guard ns.domain == NSURLErrorDomain else {
@@ -548,15 +551,15 @@ import SwiftUI
     }
     switch ns.code {
     case NSURLErrorTimedOut:
-      return "整理请求超时，网络或代理可能较慢；已自动重试，原有成果已保留"
+      return "\(subject)请求超时，网络或代理可能较慢；已自动重试，原有内容已保留"
     case NSURLErrorSecureConnectionFailed:
-      return "与整理服务的加密连接失败，网络或代理可能不稳定；已自动重试"
+      return "与服务的加密连接失败，网络或代理可能不稳定；已自动重试"
     case NSURLErrorNotConnectedToInternet:
-      return "网络已断开；已自动重试，恢复后可重新整理"
+      return "网络已断开；已自动重试，恢复后可重试"
     case NSURLErrorNetworkConnectionLost:
       return "网络连接中断；已自动重试，请稍后再试"
     default:
-      return "网络请求未完成；已自动重试，原有成果已保留"
+      return "网络请求未完成；已自动重试，原有内容已保留"
     }
   }
   /// 输出被截断时自动对半拆分重试；单次失败不应拖垮整份纪要。
@@ -837,14 +840,19 @@ import SwiftUI
       return
     }
     let task = Task<String, Error> {
-      if let call = call { return try await call(snapshot, query) }
+      if let call = call {
+        return try await retryTransient { try await call(snapshot, query) }
+      }
       let key = await loader(account)
       try Task.checkCancellation()
       guard !key.isEmpty else { throw VTError.message("请在设置中保存整理服务的API Key") }
       let text = String(snapshot.transcriptText.prefix(30000))
-      return try await Cloud(config: config).chat(
-        text: text, question: snapshot.followup(query) + "\n仅基于所给原文回答，不附加片段编号。内容可能被截取，不得声称穷尽会议。",
-        key: key)
+      let cloud = Cloud(config: config)
+      let prompt =
+        snapshot.followup(query) + "\n仅基于所给原文回答，不附加片段编号。内容可能被截取，不得声称穷尽会议。"
+      return try await retryTransient {
+        try await cloud.chat(text: text, question: prompt, key: key)
+      }
     }
     questionTask = task
     defer {
@@ -869,7 +877,8 @@ import SwiftUI
       else { return }
       document.conversation?[index].phase = error is CancellationError ? .cancelled : .failed
       document.conversation?[index].answer =
-        (error as? VTError)?.localizedDescription ?? "请求未完成，请重试；原有对话已保留。"
+        (error as? VTError)?.localizedDescription
+        ?? failureMessage(error, subject: "问答")
       save()
     }
   }

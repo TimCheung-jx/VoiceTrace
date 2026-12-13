@@ -227,6 +227,7 @@ import Foundation
     checkInterruptedDuration()
     try await checkLateStart(root)
     try await checkAnalysisRetry(response)
+    try await checkAskRetry()
     try await checkEmptyTranscription()
     try await checkAnalysisCredentials()
     try await checkBailianSettings()
@@ -698,6 +699,33 @@ final class FakeLocalCapture: VTLocalCapture {
   precondition(calls == 3 && w.document.analysis.minutes.count == 3
     && w.document.analysis.states["minutes"]?.phase == .ready)
   print("PASS: 空内容和无效 JSON 只重试一次，鉴权失败不重试，网络中断与限流自动退避重试，截断拆分合并；待办重试超时不丢失纪要和可视化观点图，重开后可用。")
+}
+
+@MainActor func checkAskRetry() async throws {
+  let w = VTWorkspace()
+  w.retryPause = { _ in }
+  w.document = VTFixture.source()
+  var calls = 0
+  w.question = "测试问答重试"
+  await w.ask { _, _ in
+    calls += 1
+    if calls == 1 { throw URLError(.timedOut) }
+    return "仅基于原文的回答"
+  }
+  precondition(
+    calls == 2 && w.answer == "仅基于原文的回答"
+      && w.document.conversation?.last?.phase == .answered
+      && w.document.conversation?.last?.answer == "仅基于原文的回答")
+  calls = 0
+  w.question = "超时耗尽"
+  await w.ask { _, _ in
+    calls += 1
+    throw URLError(.timedOut)
+  }
+  precondition(
+    calls == 3 && w.document.conversation?.last?.phase == .failed
+      && (w.document.conversation?.last?.answer.contains("问答请求超时") ?? false))
+  print("PASS: 问答遇到超时自动退避重试，耗尽后保留可读的失败原因。")
 }
 
 @MainActor func checkEmptyTranscription() async throws {

@@ -36,7 +36,10 @@ enum VTModelClient {
         throw VTError.message("整理服务鉴权失败，请检查当前服务的密钥和权限" + detail)
       }
       if status == 429 {
-        throw VTError.message("整理服务限流或额度不足，请稍后重试" + detail)
+        throw VTError.transient("整理服务限流或额度不足" + detail)
+      }
+      if (500...599).contains(status) {
+        throw VTError.transient("整理服务暂时不可用（HTTP \(status)）" + detail)
       }
       throw VTError.message("整理服务请求失败（HTTP \(status)），原有成果已保留" + detail)
     }

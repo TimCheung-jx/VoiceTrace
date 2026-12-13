@@ -41,6 +41,8 @@ import SwiftUI
   let recorder: VTRecorder
   let credentialReader: (String) async -> String
   private var loop: Task<Void, Never>?
+  /// 测试可替换的等待实现；生产环境按 2/5 秒退避。
+  var retryPause: (UInt64) async -> Void = { ns in try? await Task.sleep(nanoseconds: ns) }
   private var generation: Task<Void, Never>?
   private var questionTask: Task<String, Error>?
   private var questionToken = UUID()
@@ -503,13 +505,58 @@ import SwiftUI
         for section in sections where !self.document.protected.contains(section.rawValue) {
           self.document.analysis.states[section.rawValue] = VTArtifactState(
             phase: .failed,
-            message: (error as? VTError)?.localizedDescription ?? "网络请求未完成；已有内容保留，请检查连接后重试",
+            message: self.analysisFailure(error),
             updated: Date(), revision: snapshot.revision)
         }
         self.status = "整理未完成；录音不受影响"
         self.save()
       }
       self.busy = false
+    }
+  }
+  /// 网络抖动与限流不应该让整份纪要直接失败：退避重试两次后再报错。
+  private func callWithRetry(
+    _ chunk: VTDocument, call: @escaping (VTDocument) async throws -> String
+  ) async throws -> String {
+    var attempt = 0
+    while true {
+      do { return try await call(chunk) } catch {
+        try Task.checkCancellation()
+        guard Self.isTransient(error), attempt < 2 else { throw error }
+        attempt += 1
+        status = "网络不稳定，\(attempt == 1 ? 2 : 5) 秒后重试…"
+        await retryPause(attempt == 1 ? 2_000_000_000 : 5_000_000_000)
+        try Task.checkCancellation()
+      }
+    }
+  }
+  static func isTransient(_ error: Error) -> Bool {
+    if case VTError.transient = error { return true }
+    let ns = error as NSError
+    guard ns.domain == NSURLErrorDomain else { return false }
+    return [
+      NSURLErrorTimedOut, NSURLErrorNetworkConnectionLost, NSURLErrorNotConnectedToInternet,
+      NSURLErrorCannotConnectToHost, NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed,
+      NSURLErrorSecureConnectionFailed, NSURLErrorResourceUnavailable,
+    ].contains(ns.code)
+  }
+  private func analysisFailure(_ error: Error) -> String {
+    if let vt = error as? VTError { return vt.localizedDescription }
+    let ns = error as NSError
+    guard ns.domain == NSURLErrorDomain else {
+      return "网络请求未完成；已有内容保留，请检查连接后重试"
+    }
+    switch ns.code {
+    case NSURLErrorTimedOut:
+      return "整理请求超时，网络或代理可能较慢；已自动重试，原有成果已保留"
+    case NSURLErrorSecureConnectionFailed:
+      return "与整理服务的加密连接失败，网络或代理可能不稳定；已自动重试"
+    case NSURLErrorNotConnectedToInternet:
+      return "网络已断开；已自动重试，恢复后可重新整理"
+    case NSURLErrorNetworkConnectionLost:
+      return "网络连接中断；已自动重试，请稍后再试"
+    default:
+      return "网络请求未完成；已自动重试，原有成果已保留"
     }
   }
   /// 输出被截断时自动对半拆分重试；单次失败不应拖垮整份纪要。
@@ -520,13 +567,13 @@ import SwiftUI
     do {
       let parsed: VTAnalysis
       do {
-        let raw = try await call(chunk)
+        let raw = try await callWithRetry(chunk, call: call)
         try Task.checkCancellation()
         parsed = try VTAnalyzer.ingest(raw, document: chunk, model: model)
       } catch VTError.invalidOutput {
         try Task.checkCancellation()
         status = "整理结果为空或格式不完整，正在重试…"
-        let retry = try await call(chunk)
+        let retry = try await callWithRetry(chunk, call: call)
         try Task.checkCancellation()
         return try VTAnalyzer.ingest(retry, document: chunk, model: model)
       }
@@ -534,7 +581,7 @@ import SwiftUI
       guard !failed.isEmpty else { return parsed }
       status = "部分结果正在重新校验…"
       do {
-        let retry = try await call(chunk)
+        let retry = try await callWithRetry(chunk, call: call)
         try Task.checkCancellation()
         return try VTAnalyzer.ingest(
           retry, document: chunk, previous: parsed, model: model, sections: failed)

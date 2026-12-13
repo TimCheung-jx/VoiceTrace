@@ -5,9 +5,11 @@ enum VTError: LocalizedError {
   case message(String)
   case invalidOutput(String)
   case truncated
+  /// 限流、服务端 5xx 或网络中断这类临时故障，调用方可以退避后重试。
+  case transient(String)
   var errorDescription: String? {
     switch self {
-    case .message(let text), .invalidOutput(let text): return text
+    case .message(let text), .invalidOutput(let text), .transient(let text): return text
     case .truncated: return "模型输出被截断，请缩短片段或调整模型"
     }
   }

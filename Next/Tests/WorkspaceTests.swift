@@ -618,6 +618,7 @@ final class FakeLocalCapture: VTLocalCapture {
 
 @MainActor func checkAnalysisRetry(_ response: URL) async throws {
   let w = VTWorkspace()
+  w.retryPause = { _ in }
   w.document = VTFixture.source()
   let good = try String(contentsOf: response, encoding: .utf8)
   var calls = 0
@@ -637,7 +638,7 @@ final class FakeLocalCapture: VTLocalCapture {
   }
   try await eventually { !w.busy }
   let result = try w.repository!.load(w.document.id)!.analysis
-  precondition(calls == 2 && result.states["tasks"]?.phase == .failed
+  precondition(calls == 4 && result.states["tasks"]?.phase == .failed
     && result.states["graph"]?.phase == .ready && result.states["minutes"]?.phase == .ready
     && VTLayout.make(result.graph).items.count == 9 && result.minutes.count == 3)
   let config = VTModelConfig(baseURL: "https://example.invalid", model: "test", jsonMode: true)
@@ -673,7 +674,30 @@ final class FakeLocalCapture: VTLocalCapture {
   }
   try await eventually { !w.busy }
   precondition(calls == 3 && w.document.analysis.minutes.flatMap { $0.sourceIDs } == ["u1", "u4"])
-  print("PASS: 空内容和无效 JSON 只重试一次，鉴权失败不重试，截断拆分合并；待办重试超时不丢失纪要和可视化观点图，重开后可用。")
+  // 网络瞬时中断自动退避重试，恢复后照常产出纪要。
+  w.document = VTFixture.source()
+  calls = 0
+  w.analyze(sections: [.minutes, .graph], model: "test", scope: "transient-network") { _ in
+    calls += 1
+    if calls == 1 { throw URLError(.networkConnectionLost) }
+    return good
+  }
+  try await eventually { !w.busy }
+  precondition(calls == 2 && w.document.analysis.minutes.count == 3
+    && w.document.analysis.graph.nodes.count == 9
+    && w.document.analysis.states["minutes"]?.phase == .ready)
+  // 限流（429）同样重试，第三次成功。
+  calls = 0
+  w.analyze(sections: [.minutes], model: "test", scope: "transient-limited") { doc in
+    try await VTModelClient.request(document: doc, config: config, key: "fake") { _ in
+      calls += 1
+      return calls < 3 ? (Data(), 429) : (try VTFixture.envelope(good), 200)
+    }
+  }
+  try await eventually { !w.busy }
+  precondition(calls == 3 && w.document.analysis.minutes.count == 3
+    && w.document.analysis.states["minutes"]?.phase == .ready)
+  print("PASS: 空内容和无效 JSON 只重试一次，鉴权失败不重试，网络中断与限流自动退避重试，截断拆分合并；待办重试超时不丢失纪要和可视化观点图，重开后可用。")
 }
 
 @MainActor func checkEmptyTranscription() async throws {

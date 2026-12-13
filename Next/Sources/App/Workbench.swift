@@ -521,10 +521,16 @@ struct VTWorkbench: View {
             .font(.caption).foregroundStyle(.secondary)
         }
         if w.document.utterances.isEmpty {
+          let recorded = w.document.recordedDuration
           HStack {
             VStack(alignment: .leading, spacing: 12) {
-              Text("开始一场会议").font(.title2.weight(.semibold))
-              Text("录音或导入逐字稿后，即可整理会议纪要和观点图。").foregroundStyle(.secondary)
+              Text(recorded > 0 ? "这段录音还没识别出文字" : "开始一场会议")
+                .font(.title2.weight(.semibold))
+              Text(
+                recorded > 0
+                  ? "录音已保存在本机（\(vtTime(recorded))），可点右上角「追加录音」继续，或导入逐字稿后整理。"
+                  : "录音或导入逐字稿后，即可整理会议纪要和观点图。"
+              ).foregroundStyle(.secondary)
               Button("导入逐字稿…") { importTranscript() }
             }
             Spacer()

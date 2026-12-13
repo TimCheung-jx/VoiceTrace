@@ -113,7 +113,7 @@ extension VTSpeechSocket {
   private var profile = SpeechProfile()
   private var key = ""
   private var latestPartial = ""
-  private var retryCount = 0
+  var retryCount = 0
   // 自适应本底噪声：安静房间用更低阈值，嘈杂环境不因底噪误判为持续说话。
   private var noiseFloor: Float = -1
   private let permission: () async -> Bool
@@ -474,8 +474,18 @@ extension VTSpeechSocket {
         }
       } catch {
         if !Task.isCancelled, self.sessionID == expected {
-          self.record("recognition_connection_error", code: (error as NSError).code)
-          self.connectionFailed("实时识别连接中断", retry: true)
+          let code = (error as NSError).code
+          self.record("recognition_connection_error", code: code)
+          let reason: String
+          switch code {
+          case NSURLErrorSecureConnectionFailed:
+            reason = "与实时识别服务的加密连接被中断（网络或代理不稳定），已自动重试"
+          case NSURLErrorNotConnectedToInternet:
+            reason = "网络已断开，恢复后会自动重连"
+          default:
+            reason = "实时识别连接中断"
+          }
+          self.connectionFailed(reason, retry: true)
         }
       }
     }
@@ -521,19 +531,28 @@ extension VTSpeechSocket {
       latestPartial = ""
     }
   }
-  private func connectionFailed(_ reason: String, retry: Bool) {
+  func connectionFailed(_ reason: String, retry: Bool) {
     preserveDraft()
+    let liveFor = health.connectedAt.map { now().timeIntervalSince($0) } ?? 0
     closeSocket()
     guard state == .recording else {
       finishConnection()
       return
     }
+    // 一场会里掉线几次不代表服务不可用：刚断的是稳定工作过的连接时再给一轮预算，
+    // 否则长会议一次抖动就会耗尽预算，此后整场只剩本地录音。
+    if retry, retryCount >= 3, liveFor >= 30 {
+      record("recognition_refill")
+      retryCount = 0
+    }
     guard retry, retryCount < 3 else {
+      record("recognition_offline", code: retryCount)
       publish(.offline, reason + "；本地录音继续，可重连或会后补转写")
       return
     }
     retryCount += 1
     let delay: UInt64 = retryCount == 1 ? 1 : retryCount == 2 ? 3 : 8
+    record("recognition_retry", code: Int(delay))
     publish(.retrying, reason + "；\(delay)秒后第\(retryCount)次重连，本地录音继续。中断片段需会后补转写")
     retryTask = Task {
       try? await Task.sleep(nanoseconds: delay * 1_000_000_000)

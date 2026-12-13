@@ -221,6 +221,7 @@ import Foundation
     try await checkWorkspaceLocalFirst()
     print("PASS: 提交后立即清空输入，连续问答保留及重开，回答不覆盖下一条草稿；未定稿提示关闭后原文保留。")
     try await checkRecorderRecovery(root)
+    try await checkRetryBudget(root)
     try await checkCredentialRetry(root)
     try await checkCredentialWaiting(root)
     checkInterruptedDuration()
@@ -384,6 +385,36 @@ final class FakeLocalCapture: VTLocalCapture {
   try r.stop()
   precondition(r.state == .ended && audio.count == 2)
   print("PASS: 模拟有声无回字→自动重连建立新连接；本地采集不中断；手动重连接续音频；旧任务隔离；结束保存及再次录音。未访问真实麦克风、网络或密钥。")
+}
+
+@MainActor func checkRetryBudget(_ root: URL) async throws {
+  let capture = FakeLocalCapture()
+  var sockets: [FakeSpeechSocket] = []
+  var clock = Date(timeIntervalSince1970: 3000)
+  let r = VTRecorder(
+    permission: { true }, makeCapture: { capture },
+    makeSocket: { _ in
+      let s = FakeSpeechSocket()
+      sockets.append(s)
+      return s
+    }, now: { clock })
+  var profile = SpeechProfile()
+  profile.workspace = "fictional-workspace"
+  var status: [String] = []
+  r.onStatus = { status.append($0) }
+  try await r.start(folder: root, offset: 0, profile: profile, key: "fictional-only")
+  try await eventually { sockets.count == 1 && !sockets[0].sent.isEmpty }
+  try sockets[0].event("task-started", id: r.sessionID)
+  try await eventually { r.health.phase == .live }
+  // 连接已稳定工作五分钟，此时预算即便被此前的抖动占满，也应重置后继续重连。
+  clock = clock.addingTimeInterval(300)
+  r.retryCount = 3
+  r.connectionFailed("虚构断线", retry: true)
+  precondition(r.health.phase == .retrying && r.retryCount == 1)
+  precondition(status.last?.contains("第1次重连") == true)
+  try r.stop()
+  precondition(r.state == .ended)
+  print("PASS: 稳定工作过的连接掉线后重置重连预算并继续重连，不整场停在仅本地录音。")
 }
 
 @MainActor func checkLocalFirst(_ root: URL) async throws {

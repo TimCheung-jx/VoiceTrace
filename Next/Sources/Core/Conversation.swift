@@ -48,6 +48,8 @@ struct VTStartupTrace: Codable {
         "recognition_timeout": "识别连接超时", "recognition_rejected": "服务商拒绝识别任务",
         "recognition_stalled": "检测到声音但无识别结果", "recognition_ping_failed": "识别心跳无响应",
         "recognition_finished": "服务端提前结束识别", "credentials_unavailable": "服务凭据未能取得",
+        "recognition_retry": "已排定识别重连", "recognition_offline": "实时识别已停止",
+        "recognition_refill": "稳定连接掉线，重置重连预算",
         "credentials_waiting": "等待系统钥匙串授权",
         "no_audio_buffers": "麦克风未产生音频", "requested": "开始录音请求", "permission_denied": "麦克风权限未允许",
         "permission_ready": "麦克风权限就绪",
@@ -70,7 +72,8 @@ struct VTStartupTrace: Codable {
   static let stages: Set<String> = [
     "recognition_connection_error", "recognition_send_error", "recognition_timeout",
     "recognition_rejected", "recognition_stalled", "recognition_ping_failed",
-    "recognition_finished", "credentials_unavailable", "no_audio_buffers",
+    "recognition_finished", "recognition_retry", "recognition_offline", "recognition_refill",
+    "credentials_unavailable", "no_audio_buffers",
     "requested", "permission_denied", "permission_ready", "audio_starting",
     "engine_started",
     "engine_start_failed",
@@ -88,7 +91,8 @@ struct VTStartupTrace: Codable {
   static let important: Set<String> = failures.union([
     "recognition_connection_error", "recognition_send_error", "recognition_timeout",
     "recognition_rejected", "recognition_stalled", "recognition_ping_failed",
-    "recognition_finished", "credentials_unavailable", "startup_buffer_full",
+    "recognition_finished", "recognition_retry", "recognition_offline", "recognition_refill",
+    "credentials_unavailable", "startup_buffer_full",
   ])
   var hasFailure: Bool { events.contains { Self.failures.contains($0.stage) } }
   @discardableResult mutating func record(_ stage: String, code: Int = 0) -> Bool {

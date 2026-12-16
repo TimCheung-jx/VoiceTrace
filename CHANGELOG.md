@@ -1,5 +1,12 @@
 # 更新记录 / Changelog
 
+## 0.14.1 — 2026-12-16
+
+- 断网时继续本地录音，保存缺失片段并分段补转写，保留人工校订和发言人姓名。暂停后可直接结束录音。
+- 当前会议可独立整理，补回文字后更新纪要。长逐字稿遇到模型截断时会拆小片段重试。笔记输入后自动保存。
+- Local recording continues through network outages. Missing segments are queued for transcription, preserving edits and speaker names. A paused recording can be ended directly.
+- Final analysis can run while another meeting is being transcribed and refresh when missing text arrives. Long transcripts are split again when model output is truncated. Notes save automatically.
+
 ## 0.14.0 — 2026-12-13
 
 > 公开源码、清洁版与个人版同版本发布；README 截图均由虚构会议数据生成。

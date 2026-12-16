@@ -21,10 +21,45 @@ import SQLite3
         requests += 1
         let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
         precondition(
-          body["response_format"] != nil
+          body["response_format"] != nil && body["max_tokens"] == nil
             && request.value(forHTTPHeaderField: "Authorization") == "Bearer fictional-only")
         return (try VTFixture.envelope(fixture), 200)
       })
+    var long = doc
+    long.utterances = [doc.utterances[0]]
+    long.utterances[0].text = String(repeating: "会", count: 2999) + "👩🏽‍💻结束"
+    let split = try VTAnalyzer.chunks(long)
+    let rows = split.flatMap(\.utterances)
+    precondition(rows.count > 1 && rows.allSatisfy { $0.id == doc.utterances[0].id })
+    precondition(rows.map(\.text).joined() == long.utterances[0].text)
+    precondition(rows.allSatisfy { $0.text.count > 1 && $0.text.count <= 3000 })
+    for (status, body) in [
+      (413, ""), (400, #"{"error":{"code":"context_length_exceeded"}}"#),
+      (400, #"{"message":"maximum context length reached"}"#)
+    ] {
+      do {
+        _ = try await VTModelClient.request(document: doc, config: config, key: "fixture") { _ in
+          (Data(body.utf8), status)
+        }
+        preconditionFailure("应拆分超过服务上下文的片段")
+      } catch VTError.truncated {}
+    }
+    for status in [400, 401, 403, 404, 429, 503] {
+      do {
+        _ = try await VTModelClient.request(document: doc, config: config, key: "fixture") { _ in
+          (Data(#"{"error":{"message":"fictional-private-marker"}}"#.utf8), status)
+        }
+        preconditionFailure()
+      } catch {
+        precondition(!error.localizedDescription.contains("fictional-private-marker"))
+        if case VTError.transient = error {
+          precondition(status == 429 || status == 503)
+        } else {
+          precondition(status != 429 && status != 503)
+        }
+      }
+    }
+    print("PASS: 单行长文完整分段并保留出处，服务上下文超限触发拆分，错误不回显服务端正文。")
     doc.analysis = try VTAnalyzer.ingest(result, document: doc, model: "fictional")
     precondition(
       VTSection.allCases.allSatisfy { doc.analysis.states[$0.rawValue]?.phase == .ready })

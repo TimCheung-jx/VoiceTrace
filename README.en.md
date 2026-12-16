@@ -4,13 +4,13 @@
 
 [简体中文](README.md) · [MIT License](LICENSE) · [Changelog](CHANGELOG.md) · [Security & privacy](SECURITY.md)
 
-![VoiceTrace 0.14.0 workbench with a fictional meeting recording: centered voice ring and live status](docs/images/workspace.jpg)
+![Paused recording with End and Resume controls in a fictional meeting.](docs/images/workspace-paused.png)
 
 ## Overview
 
 VoiceTrace uses SwiftUI, AppKit and system audio APIs. Meeting data stays in a local library; live Mandarin recognition and meeting analysis use cloud APIs configured by the user. No local language model is required.
 
-The current release is **0.14.0, a testing release**, for Intel and Apple Silicon Macs. The public source and clean build contain no author's API keys, Workspace IDs, private profiles or real meeting data. All screenshots and test inputs are fictional.
+The current release is **0.14.1, a testing release**, for Intel and Apple Silicon Macs. The public source and clean build contain no author's API keys, Workspace IDs, private profiles or real meeting data. All screenshots and test inputs are fictional.
 
 ## Features
 
@@ -47,8 +47,8 @@ From the repository root:
 Outputs:
 
 ```text
-outputs/VoiceTrace-0.14.0-clean/声迹VoiceTrace Clean.app
-outputs/VoiceTrace-0.14.0-clean.zip
+outputs/VoiceTrace-0.14.1-clean/声迹VoiceTrace Clean.app
+outputs/VoiceTrace-0.14.1-clean.zip
 ```
 
 Extract the app and place it in Applications. Builds use an ad-hoc local signature and are **not Developer ID notarized**. macOS may require launch and microphone approval. Persistent Keychain authorization across updates is not guaranteed.

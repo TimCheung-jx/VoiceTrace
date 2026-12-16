@@ -91,9 +91,33 @@ import Foundation
       AudioRecoveryBudget.needsRecovery(engineRunning: false, actual: "48k:2", expected: "48k:2"))
     precondition(
       AudioRecoveryBudget.needsRecovery(engineRunning: true, actual: "32k:1", expected: "48k:2"))
-    precondition(
-      budget.allow(at: 1) && budget.allow(at: 2) && budget.allow(at: 3) && !budget.allow(at: 4)
-        && budget.allow(at: 12))
+    var delays: [TimeInterval] = []
+    while let delay = budget.nextDelay() {
+      delays.append(delay)
+      precondition(delays.count < 20)
+    }
+    precondition(delays == delays.sorted() && delays.reduce(0, +) >= 30)
+    precondition(budget.nextDelay() == nil)
+    budget = AudioRecoveryBudget()
+    precondition(budget.nextDelay() == delays.first)
+
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let pcm = folder.appendingPathComponent("mock.pcm")
+    let samples = Data([1, 2, 3, 4])
+    try samples.write(to: pcm)
+    let wav = try AudioCapture.finalize(pcm: pcm, bytes: 4)
+    let persisted = try Data(contentsOf: wav)
+    precondition(persisted == Wire.wavHeader(bytes: 4) + samples)
+    for expectedBytes: UInt32 in [0, 2, 6] {
+      do {
+        _ = try AudioCapture.finalize(pcm: pcm, bytes: expectedBytes)
+        preconditionFailure("空录音或文件长度不符时应提示失败")
+      } catch is AppError {}
+    }
+    let original = try Data(contentsOf: pcm)
+    precondition(original == samples)
+    print("PASS: 设备恢复逐步退避；WAV 保存校验，空录音及截断识别，原始录音保留。")
     print(
       "PASS: 实际PCM转换器离线处理16/32/44.1/48kHz、单/双声道及格式切换；空预热缓冲、非有限值、裁剪；无效配置通知过滤和恢复次数限制。未开启麦克风或访问网络。"
     )

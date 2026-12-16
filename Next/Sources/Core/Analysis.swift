@@ -23,7 +23,7 @@ enum VTAnalyzer {
   }
   static func ingest(
     _ raw: String, document: VTDocument, previous: VTAnalysis? = nil, model: String,
-    sections: Set<VTSection> = Set(VTSection.allCases)
+    sections: Set<VTSection> = Set(VTSection.allCases), fragment: String = ""
   ) throws -> VTAnalysis {
     var clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     if clean.hasPrefix("```"), let newline = clean.firstIndex(of: "\n"), clean.hasSuffix("```") {
@@ -60,6 +60,12 @@ enum VTAnalyzer {
     }
     func person(_ id: String?) throws {
       if let id = id, !speakers.contains(id) { throw VTError.message("出现原文不存在的发言人；未采用本次结果") }
+    }
+    func resultID(_ base: String) -> String {
+      vtID(fragment.isEmpty ? base : fragment + "|" + base)
+    }
+    func nodeID(_ node: VTNode) -> String {
+      resultID(node.kind.rawValue + "|" + node.title + "|" + node.sourceIDs.sorted().joined(separator: ","))
     }
     for section in VTSection.allCases where sections.contains(section) {
       do {
@@ -103,15 +109,7 @@ enum VTAnalyzer {
             }
           }
           // 本地生成稳定编号，避免模型短编号在分段结果之间冲突。
-          let map = Dictionary(
-            uniqueKeysWithValues: graph.nodes.map {
-              (
-                $0.id,
-                vtID(
-                  $0.kind.rawValue + "|" + $0.title + "|"
-                    + $0.sourceIDs.sorted().joined(separator: ","))
-              )
-            })
+          let map = Dictionary(uniqueKeysWithValues: graph.nodes.map { ($0.id, nodeID($0)) })
           for i in graph.nodes.indices { graph.nodes[i].id = map[graph.nodes[i].id]! }
           for i in graph.edges.indices {
             graph.edges[i].from = map[graph.edges[i].from]!
@@ -127,7 +125,7 @@ enum VTAnalyzer {
             guard ["背景", "讨论", "决定", "待确认"].contains(rows[i].category) else {
               throw VTError.message("纪要分类无效")
             }
-            rows[i].id = vtID(rows[i].title + rows[i].sourceIDs.joined())
+            rows[i].id = resultID(rows[i].title + rows[i].sourceIDs.joined())
           }
           result.minutes = rows
         case .disputes:
@@ -135,14 +133,7 @@ enum VTAnalyzer {
           guard rows.count <= 100 else { throw VTError.message("分歧条目过多") }
           let originalGraph: VTGraph = try decode("graph", VTGraph.self)
           let map = Dictionary(
-            originalGraph.nodes.map {
-              (
-                $0.id,
-                vtID(
-                  $0.kind.rawValue + "|" + $0.title + "|"
-                    + $0.sourceIDs.sorted().joined(separator: ","))
-              )
-            }, uniquingKeysWith: { $1 })
+            originalGraph.nodes.map { ($0.id, nodeID($0)) }, uniquingKeysWith: { $1 })
           for i in rows.indices {
             try content(rows[i].title, rows[i].outcome)
             try refs(rows[i].sourceIDs)
@@ -156,7 +147,7 @@ enum VTAnalyzer {
               else { throw VTError.message("分歧引用的观点尚未通过校验，请先重试观点图") }
               return id
             }
-            rows[i].id = vtID(rows[i].title + rows[i].sourceIDs.joined())
+            rows[i].id = resultID(rows[i].title + rows[i].sourceIDs.joined())
           }
           result.disputes = rows
         case .tasks:
@@ -174,7 +165,7 @@ enum VTAnalyzer {
             {
               throw VTError.message("任务期限没有原文依据，请重试此项")
             }
-            rows[i].id = vtID(rows[i].title + rows[i].sourceIDs.sorted().joined())
+            rows[i].id = resultID(rows[i].title + rows[i].sourceIDs.sorted().joined())
           }
           result.tasks = rows
         case .chapters:
@@ -183,7 +174,7 @@ enum VTAnalyzer {
           for i in rows.indices {
             try content(rows[i].title, rows[i].detail)
             try refs(rows[i].sourceIDs)
-            rows[i].id = vtID(rows[i].title + rows[i].sourceIDs.joined())
+            rows[i].id = resultID(rows[i].title + rows[i].sourceIDs.joined())
           }
           rows.sort {
             (document.sources($0.sourceIDs).first?.start ?? 0)
@@ -201,26 +192,62 @@ enum VTAnalyzer {
     }
     return result
   }
-  // 分片按“模型输出上限”而非输入上下文设置：5个成果字段同时生成时，
-  // 7500字原文很容易触发8192 token截断，整段被判失败。3000字留出足够余量。
   static func chunks(_ doc: VTDocument, limit: Int = 3000) throws -> [VTDocument] {
+    guard limit > 0 else { throw VTError.message("整理片段长度必须大于零") }
     var results: [VTDocument] = []
     var chunk = doc
     chunk.utterances = []
-    for row in doc.utterances {
-      // 单句太长时明确报错，避免悄悄丢弃来源或无限请求。
-      guard row.text.count <= limit else { throw VTError.message("有一段逐字稿过长，请先分段后整理") }
-      if chunk.utterances.reduce(0, { $0 + $1.text.count }) + row.text.count > limit
-        && !chunk.utterances.isEmpty
-      {
-        results.append(chunk)
-        chunk.utterances = []
-      }
-      chunk.utterances.append(row)
+    var count = 0
+    func flush() {
+      guard !chunk.utterances.isEmpty else { return }
+      results.append(chunk)
+      chunk.utterances = []
+      count = 0
     }
-    if !chunk.utterances.isEmpty { results.append(chunk) }
+    for row in doc.utterances {
+      let length = row.text.count
+      if count + length > limit || chunk.utterances.count == 40 { flush() }
+      if length <= limit {
+        chunk.utterances.append(row)
+        count += length
+        continue
+      }
+      // 每个子段单独请求，沿用原文 ID、时间和发言人，回听时定位到原段。
+      let pieces = (length - 1) / limit + 1
+      var rest = row.text[...]
+      for index in 0..<pieces {
+        let width = length / pieces + (index < length % pieces ? 1 : 0)
+        let end = rest.index(rest.startIndex, offsetBy: width)
+        var part = row
+        part.text = String(rest[..<end])
+        chunk.utterances = [part]
+        flush()
+        rest = rest[end...]
+      }
+    }
+    flush()
     return results
   }
+
+  static func bisect(_ chunk: VTDocument) throws -> (VTDocument, VTDocument) {
+    let rows = chunk.utterances
+    guard let first = rows.first else { throw VTError.truncated }
+    var left = chunk
+    var right = chunk
+    if rows.count == 1 {
+      let length = first.text.count
+      guard length > 1 else { throw VTError.truncated }
+      let middle = first.text.index(first.text.startIndex, offsetBy: length / 2)
+      left.utterances[0].text = String(first.text[..<middle])
+      right.utterances[0].text = String(first.text[middle...])
+    } else {
+      let middle = rows.count / 2
+      left.utterances = Array(rows.prefix(middle))
+      right.utterances = Array(rows.dropFirst(middle))
+    }
+    return (left, right)
+  }
+
   static func merge(_ parts: [VTAnalysis], document: VTDocument, previous: VTAnalysis) -> VTAnalysis
   {
     var out = previous

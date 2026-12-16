@@ -40,6 +40,16 @@ struct VTUtterance: Codable, Identifiable, Equatable {
   var speakerID: String?
   var text: String
 }
+struct VTGap: Codable, Identifiable, Equatable {
+  var id = UUID().uuidString
+  let audioID: String
+  let start: Double
+  let end: Double
+  let service: String
+  enum Retry: String, Codable { case network, manual }
+  var retry: Retry?
+}
+
 struct VTAudio: Codable, Identifiable, Equatable {
   var id = UUID().uuidString
   var path: String
@@ -156,6 +166,7 @@ struct VTDocument: Codable, Identifiable, Equatable {
   var speakers: [VTSpeaker] = []
   var utterances: [VTUtterance] = []
   var audio: [VTAudio] = []
+  var pendingGaps: [VTGap]?
   var notes = ""
   var analysis = VTAnalysis()
   var cache: [String: VTAnalysis] = [:]

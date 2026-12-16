@@ -78,8 +78,9 @@ struct VTWorkbench: View {
         }
         Divider()
         HStack {
-          Circle().fill(w.saved ? Color.green : Color.red).frame(width: 5, height: 5)
-          Text(w.saved ? "已保存在本机" : "保存失败")
+          Circle().fill(!w.saved ? Color.red : w.notesPending ? Color.orange : Color.green)
+            .frame(width: 5, height: 5)
+          Text(!w.saved ? "保存失败" : w.notesPending ? "笔记待保存…" : "已保存在本机")
           Spacer()
           Text(w.status).lineLimit(1)
         }.font(.system(size: 11)).foregroundStyle(.secondary).padding(.horizontal, 18).frame(
@@ -217,6 +218,7 @@ struct VTWorkbench: View {
         Button("录音启动诊断") { w.showStartupInfo = true }
         Button("恢复中断录音") { w.recoverRecordings() }
         Button("修订历史") {
+          guard w.flushNotes() else { return }
           w.history = (try? w.repository?.history(w.document.id)) ?? []
           backupSheet = true
         }
@@ -229,7 +231,7 @@ struct VTWorkbench: View {
       } label: {
         Label("设置与服务", systemImage: "slider.horizontal.3")
       }.buttonStyle(.plain)
-      Text("VoiceTrace  0.14.0").font(.system(size: 10)).foregroundStyle(.secondary)
+      Text("VoiceTrace  0.14.1").font(.system(size: 10)).foregroundStyle(.secondary)
     }.padding(.horizontal, 16).padding(.bottom, 20).background(VTStyle.rail)
   }
   private var voiceActivity: VTVoiceActivity {
@@ -274,15 +276,19 @@ struct VTWorkbench: View {
       HStack(spacing: 9) {
         if w.recording {
           Button("暂停") { w.stop(pause: true) }.buttonStyle(.bordered)
+        }
+        if w.recording || w.recordState == "已暂停" {
           Button {
             w.stop()
           } label: {
             Label("结束录音", systemImage: "stop.fill")
           }.buttonStyle(.borderedProminent).tint(.red)
-        } else if w.preparing || w.recordState == "正在启动麦克风" {
+            .disabled(w.document.trashed || w.preparing || (!w.recording && !w.saved))
+        }
+        if w.preparing || w.recordState == "正在启动麦克风" {
           ProgressView().controlSize(.small)
           Text("正在启动麦克风…").font(.callout)
-        } else {
+        } else if !w.recording && w.recordState != "正在收尾" {
           Button {
             Task { await w.start() }
           } label: {
@@ -412,8 +418,10 @@ struct VTWorkbench: View {
           VStack(alignment: .leading, spacing: 12) {
             Text("会议笔记").font(.title2.weight(.semibold))
             Text("在下方输入笔记，内容自动保存。AI 整理不会改写此处。").font(.callout).foregroundStyle(.secondary)
-            VTNotesEditor(text: $w.document.notes, save: { w.save() })
-              .id(w.document.id)
+            let id = w.document.id
+            VTNotesEditor(text: w.document.notes, changed: { w.editNotes($0, for: id) })
+              .id(id)
+              .onDisappear { if w.document.id == id { w.flushNotes() } }
               .frame(maxWidth: .infinity)
               .frame(height: max(200, geo.size.height - 126))
               .clipShape(RoundedRectangle(cornerRadius: 8))
@@ -658,7 +666,21 @@ struct VTWorkbench: View {
             }
             Button("确认发言人身份") { w.showSpeakers = true }.disabled(w.locked)
             Button("会后补转写与区分发言人") { importPanel = true }
-              .disabled(w.locked || w.document.audio.isEmpty)
+              .disabled(w.locked || w.document.audio.isEmpty || w.repairingID == w.document.id)
+          }
+          if let gaps = w.document.pendingGaps, !gaps.isEmpty {
+            HStack {
+              if w.repairingID == w.document.id {
+                ProgressView().controlSize(.small)
+                Text("正在补转写断线片段，剩余 \(gaps.count) 段")
+              } else if gaps.contains(where: { $0.service != w.gapService }) {
+                Text("有待补片段，请切回录音时使用的语音配置")
+              } else {
+                Text("有 \(gaps.count) 段断线录音待补转写")
+              }
+              Button("重试补转写") { w.resumeRepairs(retryCurrent: true) }
+                .disabled(w.locked || w.repairingID != nil || !gaps.contains { $0.service == w.gapService })
+            }.font(.callout)
           }
           if !w.recording && !w.locked && !w.document.audio.isEmpty && w.document.utterances.isEmpty {
             Label("录音已保存，尚无正式原文。请检查语音设置，补转写后再整理纪要和观点图。",
@@ -751,7 +773,7 @@ struct VTWorkbench: View {
             }
           }
       }
-    }.confirmationDialog("会后补转写会备份当前逐字稿并生成新版本，音频将发送到所选语音服务。", isPresented: $importPanel) {
+    }.confirmationDialog("将分段发送录音至所选语音服务。已有原文和姓名会保留，重叠内容放入未定稿。", isPresented: $importPanel) {
       Button("备份并补转写") { w.supplementalTranscription() }
     }
   }
@@ -901,10 +923,12 @@ struct VTWorkbench: View {
         doc.id = UUID().uuidString
         doc.title += "（文字恢复）"
         doc.audio = []
+        doc.pendingGaps = nil
         doc.cache = [:]
         doc.capture = "无关联录音"
         doc.trashed = false
         doc.importID = nil
+        guard !w.locked, w.flushNotes() else { return }
         w.document = doc
         w.recordState = doc.capture
         w.sourceIDs = []
@@ -925,7 +949,7 @@ struct VTWorkbench: View {
           w.issue = "文件过大，请分段导入"
           return
         }
-        w.create()
+        guard w.create() else { return }
         w.document.title = url.deletingPathExtension().lastPathComponent
         w.document.timing = "sequence"
         w.document.utterances = text.components(separatedBy: .newlines).filter {
@@ -944,8 +968,8 @@ struct VTWorkbench: View {
 
 // 录音时电平和转写会频繁刷新。让原生编辑器保留选区与中文输入法的组词状态。
 private struct VTNotesEditor: NSViewRepresentable {
-  @Binding var text: String
-  let save: () -> Void
+  let text: String
+  let changed: (String) -> Void
 
   func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -982,8 +1006,7 @@ private struct VTNotesEditor: NSViewRepresentable {
     init(_ parent: VTNotesEditor) { self.parent = parent }
     func textDidChange(_ notification: Notification) {
       guard let editor = notification.object as? NSTextView, !editor.hasMarkedText() else { return }
-      parent.text = editor.string
-      parent.save()
+      parent.changed(editor.string)
     }
   }
 }

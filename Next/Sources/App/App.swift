@@ -86,6 +86,11 @@ struct VoiceTraceNextApp: App {
         w.page = "原文"
         w.save()
       }
+      if ProcessInfo.processInfo.environment["VTNEXT_PAUSED"] == "1" {
+        w.document.capture = "已暂停"
+        w.recordState = w.document.capture
+        w.page = "原文"
+      }
       if ProcessInfo.processInfo.environment["VTNEXT_WAVE"] == "1" {
         w.recording = true
         w.recordState = "录音中"

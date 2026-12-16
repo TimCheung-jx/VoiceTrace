@@ -58,21 +58,33 @@ import Network
         #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
         #"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
         #"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
-        #"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_mindmap","arguments":{}}}"#
+        #"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_mindmap","arguments":{}}}"#,
+        #"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"read_transcript","arguments":{"offset":100}}}"#,
+        #"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"read_minutes","arguments":{}}}"#
       ]
       input.fileHandleForWriting.write(Data((lines.joined(separator:"\n") + "\n").utf8))
       try input.fileHandleForWriting.close()
       let bytes = output.fileHandleForReading.readDataToEndOfFile()
       process.waitUntilExit()
       let replies = try bytes.split(separator:10).map { try JSONSerialization.jsonObject(with:Data($0)) as! [String:Any] }
-      precondition(process.terminationStatus == 0 && replies.count == 3)
+      precondition(process.terminationStatus == 0 && replies.count == 5)
       let tools = (replies[1]["result"] as! [String:Any])["tools"] as! [[String:Any]]
       precondition(Set(tools.compactMap { $0["name"] as? String }) == ["read_mindmap","read_transcript","read_minutes"])
-      let result = (replies[2]["result"] as! [String:Any])["content"] as! [[String:Any]]
-      let payload = try JSONSerialization.jsonObject(with:Data((result[0]["text"] as! String).utf8)) as! [String:Any]
-      precondition(payload["meeting_id"] as? String == doc.id)
-      let graph = payload["graph"] as! [String:Any]
+      func payload(_ index: Int) throws -> [String: Any] {
+        let result = (replies[index]["result"] as! [String:Any])["content"] as! [[String:Any]]
+        let text = result[0]["text"] as! String
+        precondition(!text.contains("private-notes-canary"))
+        let value = try JSONSerialization.jsonObject(with:Data(text.utf8)) as! [String:Any]
+        precondition(value["meeting_id"] as? String == doc.id)
+        return value
+      }
+      let graph = try payload(2)["graph"] as! [String:Any]
       precondition((graph["nodes"] as! [Any]).count == 9 && (graph["edges"] as! [Any]).count == 7)
+      let transcript = try payload(3)
+      precondition((transcript["items"] as! [Any]).count == doc.utterances.count - 100)
+      let minutes = try payload(4)
+      precondition((minutes["items"] as! [Any]).count == doc.analysis.minutes.count && !doc.analysis.minutes.isEmpty)
+      print("PASS: 打包应用 MCP 读取观点图、分页原文和纪要，内容限于已授权的虚构会议。")
     }
     doc.trashed = true; try repo.save(doc)
     precondition(get("minutes", all).0.hasPrefix("404"))

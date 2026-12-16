@@ -221,6 +221,7 @@ import Foundation
     try await checkWorkspaceLocalFirst()
     print("PASS: 提交后立即清空输入，连续问答保留及重开，回答不覆盖下一条草稿；未定稿提示关闭后原文保留。")
     try await checkRecorderRecovery(root)
+    try await checkRecorderGapsAndFailure(root)
     try await checkRetryBudget(root)
     try await checkCredentialRetry(root)
     try await checkCredentialWaiting(root)
@@ -229,7 +230,12 @@ import Foundation
     try await checkAnalysisRetry(response)
     try await checkAskRetry()
     try await checkEmptyTranscription()
+    try await checkRepairPreservesCorrections()
+    try await checkGapQueue()
+    try await checkIndependentFinalization()
+    try await checkSplitCoverage()
     try await checkAnalysisCredentials()
+    try await checkCredentialDeadlineAndNotes()
     try await checkBailianSettings()
     try await checkSingleKeyRequests(response)
     print("PASS: 新建/切换清理临时稿；未定稿持久化；列表内改名不切换会议；批量删除/恢复。")
@@ -244,6 +250,8 @@ final class FakeLocalCapture: VTLocalCapture {
   var onEvent: ((String, Int) -> Void)?
   var push: ((Data) -> Void)?
   var meter: ((Float) -> Void)?
+  var failRecording: (() -> Void)?
+  var failFinalization = false
   var stopped = false
   var seconds: Double = 0
   func start(
@@ -251,12 +259,14 @@ final class FakeLocalCapture: VTLocalCapture {
     level: @escaping (Float) -> Void, interrupted: @escaping () -> Void, fail: @escaping () -> Void
   ) async throws {
     stopped = false
+    failRecording = fail
     push = yield
     meter = level
   }
   func duration() -> Double { seconds }
   func stop() throws -> (URL, Double)? {
     stopped = true
+    if failFinalization { throw AppError("模拟磁盘写入失败") }
     return (URL(fileURLWithPath: "/private/tmp/fictional-capture.wav"), seconds)
   }
 }
@@ -388,6 +398,64 @@ final class FakeLocalCapture: VTLocalCapture {
   print("PASS: 模拟有声无回字→自动重连建立新连接；本地采集不中断；手动重连接续音频；旧任务隔离；结束保存及再次录音。未访问真实麦克风、网络或密钥。")
 }
 
+@MainActor func checkRecorderGapsAndFailure(_ root: URL) async throws {
+  let capture = FakeLocalCapture()
+  var sockets: [FakeSpeechSocket] = []
+  let recorder = VTRecorder(
+    permission: { true }, makeCapture: { capture },
+    makeSocket: { _ in
+      let socket = FakeSpeechSocket()
+      sockets.append(socket)
+      return socket
+    })
+  var profile = SpeechProfile()
+  profile.workspace = "fixture"
+  var gaps: [Range<Double>] = []
+  var failures: [String] = []
+  var statuses: [String] = []
+  var files: [VTAudio] = []
+  recorder.onGap = { gaps.append($0..<$1) }
+  recorder.onCaptureFailure = { failures.append($0) }
+  recorder.onStatus = { statuses.append($0) }
+  recorder.onAudio = { files.append($0) }
+  var gate: CheckedContinuation<String, Never>?
+  try await recorder.start(folder: root, offset: 12, profile: profile) {
+    await withCheckedContinuation { gate = $0 }
+  }
+  try await eventually { gate != nil }
+  capture.seconds = 17
+  for _ in 0..<180 { capture.push?(Data([0, 0])) }
+  try await eventually { recorder.trace.events.contains { $0.stage == "startup_buffer_full" } }
+  gate?.resume(returning: "fictional-only")
+  try await eventually { sockets.count == 1 }
+  precondition(gaps == [12..<29])
+  try sockets[0].event("task-started", id: recorder.sessionID)
+  try await eventually { recorder.health.phase == .live }
+  capture.seconds = 21
+  try sockets[0].event("result-generated", id: recorder.sessionID,
+    row: ["text": "模拟结果", "begin_time": 0, "end_time": 2000, "sentence_end": true])
+  try await eventually { recorder.health.lastFinal != nil }
+  recorder.connectionFailed("模拟断线", retry: false)
+  capture.seconds = 27
+  recorder.reconnect()
+  try await eventually { sockets.count == 2 }
+  precondition(gaps == [12..<29, 31..<39])
+  capture.seconds = 30
+  recorder.connectionFailed("模拟断线", retry: false)
+  try recorder.stop()
+  precondition(gaps == [12..<29, 31..<39, 39..<42] && files.count == 1)
+
+  capture.failFinalization = true
+  try await recorder.start(folder: root, offset: 42, profile: profile, key: "")
+  try await eventually { recorder.health.phase == .offline }
+  statuses = []
+  capture.failRecording?()
+  try await eventually { recorder.state == .paused && !failures.isEmpty }
+  precondition(files.count == 1 && !statuses.contains { $0.contains("已保存") })
+  precondition(!failures.last!.contains("已保存"))
+  print("PASS: 启动溢出和断线后按绝对时间报告缺口，停止时补齐尾段；写盘失败不误报成功。")
+}
+
 @MainActor func checkRetryBudget(_ root: URL) async throws {
   let capture = FakeLocalCapture()
   var sockets: [FakeSpeechSocket] = []
@@ -413,6 +481,17 @@ final class FakeLocalCapture: VTLocalCapture {
   r.connectionFailed("虚构断线", retry: true)
   precondition(r.health.phase == .retrying && r.retryCount == 1)
   precondition(status.last?.contains("第1次重连") == true)
+  r.reconnect()
+  r.retryCount = 3
+  r.connectionFailed("模拟断网", retry: true)
+  precondition(r.health.phase == .offline)
+  let previous = sockets.count
+  r.networkRestored()
+  r.networkRestored()
+  try await eventually { sockets.count == previous + 1 }
+  r.connectionFailed("模拟鉴权失败", retry: false)
+  r.networkRestored()
+  precondition(r.health.phase == .offline && sockets.count == previous + 1)
   try r.stop()
   precondition(r.state == .ended)
   print("PASS: 稳定工作过的连接掉线后重置重连预算并继续重连，不整场停在仅本地录音。")
@@ -675,6 +754,24 @@ final class FakeLocalCapture: VTLocalCapture {
   }
   try await eventually { !w.busy }
   precondition(calls == 3 && w.document.analysis.minutes.flatMap { $0.sourceIDs } == ["u1", "u4"])
+  w.document = VTFixture.source()
+  w.document.utterances = [w.document.utterances[0]]
+  let paragraph = String(repeating: "前", count: 1500) + String(repeating: "后", count: 1500) + "末"
+  w.document.utterances[0].text = paragraph
+  w.analyze(sections: [.minutes], model: "test", scope: "split-single-row") { doc in
+    let source = doc.utterances[0]
+    let minute = """
+      {"minutes":[{"id":"item","title":"同一议题","category":"讨论","detail":"\(source.text)","sourceIDs":["\(source.id)"]}]}
+      """
+    return try await VTModelClient.request(document: doc, config: config, key: "fake") { _ in
+      (try VTFixture.envelope(minute, finish: source.text.count > 1500 ? "length" : "stop"), 200)
+    }
+  }
+  try await eventually { !w.busy }
+  let parts = w.document.analysis.minutes
+  precondition(parts.map(\.detail).joined() == paragraph && parts.allSatisfy { $0.sourceIDs == ["u1"] })
+  precondition(w.document.utterances.count == 1 && w.document.utterances.first?.text == paragraph)
+  print("PASS: 单行超过 3000 字且返回截断时，自动拆分并合并同名纪要，保留原文及出处。")
   // 网络瞬时中断自动退避重试，恢复后照常产出纪要。
   w.document = VTFixture.source()
   calls = 0
@@ -731,9 +828,13 @@ final class FakeLocalCapture: VTLocalCapture {
 @MainActor func checkEmptyTranscription() async throws {
   let w = VTWorkspace(credentialReader: { _ in "fake" })
   w.document = VTFixture.source()
+  let folder = try w.repository!.audioFolder(w.document.id)
+  for (name, length) in [("first.wav", 60), ("second.wav", 100)] {
+    try writeSyntheticWav(folder.appendingPathComponent(name), seconds: length)
+  }
   w.document.audio = [
-    VTAudio(path: "first.wav", offset: 0, duration: 60),
-    VTAudio(path: "second.wav", offset: 60, duration: 100),
+    VTAudio(path: folder.appendingPathComponent("first.wav").path, offset: 0, duration: 60),
+    VTAudio(path: folder.appendingPathComponent("second.wav").path, offset: 60, duration: 100),
   ]
   w.document.unfinished = [VTDraft(id: "draft", text: "待核对")]
   let original = w.document
@@ -883,4 +984,239 @@ private final class MeetingTransport: URLProtocol {
       && $0.value(forHTTPHeaderField: "Authorization") == "Bearer fake-two"
   })
   print("PASS: 测试不保存或切换会议，识别、纪要、观点图、问答分别报告；整理和追问使用同一百炼密钥，独立地址仅收到独立密钥。")
+}
+
+func writeSyntheticWav(_ file: URL, seconds: Int) throws {
+  let bytes = seconds * 32000
+  try (Wire.wavHeader(bytes: UInt32(bytes)) + Data(repeating: 1, count: bytes)).write(to: file)
+}
+
+@MainActor func checkRepairPreservesCorrections() async throws {
+  let w = VTWorkspace(credentialReader: { _ in "fixture" })
+  w.create()
+  let old = VTUtterance(id: "retained", start: 0, end: 3, speakerID: "s1", text: "人工修订")
+  w.document.speakers = [VTSpeaker(id: "s1", name: "测试人员")]
+  w.document.utterances = [old]
+  let file = try w.repository!.audioFolder(w.document.id).appendingPathComponent("synthetic.wav")
+  try writeSyntheticWav(file, seconds: 10)
+  w.document.audio = [VTAudio(path: file.path, offset: 0, duration: 10)]
+  w.document.queueGaps([5..<7, 8..<9], audio: w.document.audio[0], service: w.gapService)
+  precondition(w.save())
+  w.supplementalTranscription { _, _ in
+    [Sentence(start: 0, end: 3, text: "错误的替代文字"), Sentence(start: 5, end: 7, text: "缺失的发言")]
+  }
+  try await eventually { !w.busy }
+  guard w.document.utterances.first == old, w.document.utterances.count == 2,
+    w.document.speaker("s1") == "测试人员" else { throw AppError("补转写覆盖了人工校订或身份") }
+  let reloaded = try w.repository!.load(w.document.id)
+  guard reloaded?.pendingGaps?.map(\.start) == [8] else { throw AppError("手动补转写没有准确清除已覆盖的任务") }
+  w.finalAutomatic = false
+  w.recordState = "已暂停"
+  w.document.capture = w.recordState
+  w.stop()
+  guard w.recordState == "已结束" else { throw AppError("暂停后不能直接结束") }
+  print("PASS: 补转写保留修订、来源编号和姓名，补入遗漏发言，暂停后直接结束")
+}
+
+@MainActor func checkCredentialDeadlineAndNotes() async throws {
+  let memory = MemoryCredentials()
+  let started = DispatchSemaphore(value: 0)
+  let release = DispatchSemaphore(value: 0)
+  let finished = DispatchSemaphore(value: 0)
+  let secondRead = DispatchSemaphore(value: 0)
+  DispatchQueue.global().async {
+    let value = memory.value(for: "waiting") {
+      started.signal()
+      release.wait()
+      return "fictional"
+    }
+    precondition(value == nil)
+    finished.signal()
+  }
+  precondition(started.wait(timeout: .now() + 2) == .success)
+  DispatchQueue.global().async {
+    precondition(memory.value(for: "other") { "fixture" } == "fixture")
+    memory.clear()
+    secondRead.signal()
+  }
+  precondition(secondRead.wait(timeout: .now() + 2) == .success)
+  release.signal()
+  precondition(finished.wait(timeout: .now() + 2) == .success)
+  precondition(!memory.contains("waiting"))
+
+  var timeoutGate: CheckedContinuation<String, Never>?
+  let stalled = VTWorkspace(
+    credentialReader: { _ in await withCheckedContinuation { timeoutGate = $0 } },
+    credentialTimeout: 80_000_000)
+  stalled.document = VTFixture.source()
+  stalled.generate()
+  try await eventually { timeoutGate != nil && !stalled.locked }
+  precondition(stalled.showSettings)
+  timeoutGate?.resume(returning: "")
+
+  var cancelGate: CheckedContinuation<String, Never>?
+  let w = VTWorkspace(credentialReader: { _ in await withCheckedContinuation { cancelGate = $0 } })
+  w.document = VTFixture.source()
+  w.generate()
+  try await eventually { cancelGate != nil }
+  w.cancel()
+  try await eventually { !w.locked }
+  precondition(!w.showSettings)
+  w.create()
+  let first = w.document
+  cancelGate?.resume(returning: "")
+  for i in 1...100 { w.editNotes("虚构笔记第\(i)行", for: first.id) }
+  let repo = w.repository!
+  let before = try repo.load(first.id)
+  precondition(w.document.notes == "虚构笔记第100行" && before?.notes.isEmpty == true)
+  w.open(first)
+  let after = try repo.load(first.id)
+  precondition(after?.notes == "虚构笔记第100行" && w.document.notes == after?.notes)
+  w.editNotes("切换前最后一笔", for: first.id)
+  w.create()
+  let switched = try repo.load(first.id)
+  precondition(switched?.notes == "切换前最后一笔")
+  let second = w.document.id
+  w.editNotes("已退出的旧编辑器", for: first.id)
+  precondition(w.document.notes.isEmpty)
+  w.editNotes("等待自动保存", for: second)
+  try await eventually { !w.notesPending }
+  let saved = try repo.load(second)
+  precondition(saved?.notes == "等待自动保存")
+  w.editNotes("移入最近删除前的最后一笔", for: second)
+  w.moveToTrash([second])
+  let trash = try repo.load(second)
+  precondition(trash?.trashed == true && trash?.notes == "移入最近删除前的最后一笔")
+  print("PASS: 凭据读取超时与取消及时解锁；笔记立即可用，合并落盘、自动保存、切换与移入最近删除均保留。")
+}
+
+@MainActor func checkGapQueue() async throws {
+  let w = VTWorkspace(credentialReader: { _ in "fixture" })
+  w.create()
+  let id = w.document.id
+  let file = try w.repository!.audioFolder(id).appendingPathComponent("sample.wav")
+  var wav = Wire.wavHeader(bytes: 96000)
+  for v in [UInt8(1), 2, 3] { wav.append(Data(repeating: v, count: 32000)) }
+  try wav.write(to: file)
+  let audio = VTAudio(path: file.path, offset: 10, duration: 3)
+  do {
+    _ = try w.checkedClip(audio, meeting: UUID().uuidString, start: 10, end: 11)
+    preconditionFailure("错指其他会议的录音必须拒绝")
+  } catch is AppError {}
+  let invalid = file.deletingLastPathComponent().appendingPathComponent("invalid.wav")
+  try Data(repeating: 0, count: 32044).write(to: invalid)
+  do {
+    _ = try Cloud.wavSlice(Recording(path: invalid.path, offset: 0, duration: 1), from: 0)
+    preconditionFailure("不是有效录音")
+  } catch is AppError {}
+  w.recorder.onState(.starting)
+  w.recorder.onState(.recording)
+  w.recorder.onGap(11, 11.5)
+  w.recorder.onState(.finishing)
+  w.recorder.onAudio(audio)
+  let staged = try w.repository!.load(id)!
+  guard staged.pendingGaps?.contains(where: { $0.start <= 11 && $0.end >= 11.5 }) == true else {
+    throw AppError("收尾窗口内缺少已知断线片段")
+  }
+  w.recorder.onGap(11.2, 12)
+  w.recorder.onState(.ended)
+  let queued = try w.repository!.load(id)!
+  precondition(queued.pendingGaps?.count == 1)
+  let next = VTWorkspace(credentialReader: { _ in "fixture" })
+  next.settings = w.settings
+  next.open(queued)
+  var calls = 0
+  next.gapRequest = { clip, offset in
+    calls += 1
+    precondition(clip.offset == 11 && clip.duration == 1)
+    let bytes = try Cloud.wavSlice(clip, from: offset)
+    precondition(bytes == Wire.wavHeader(bytes: 32000) + Data(repeating: 2, count: 32000))
+    throw AppError("模拟离线")
+  }
+  next.resumeRepairs()
+  await next.repairWorker?.value
+  precondition(calls == 1 && next.document.pendingGaps?.count == 1)
+  next.refresh()
+  let waiting = try next.repository!.load(id)!
+  precondition(waiting.pendingGaps?.first?.retry == .manual)
+  next.networkChanged(false)
+  next.networkChanged(true)
+  await next.repairWorker?.value
+  next.resumeRepairs()
+  await next.repairWorker?.value
+  guard calls == 1 else { throw AppError("无关事件导致重复上传") }
+  next.moveToTrash([id])
+  next.resumeRepairs()
+  await next.repairWorker?.value
+  precondition(calls == 1)
+  next.moveToTrash([id], restore: true)
+  next.gapRequest = { _, _ in
+    calls += 1
+    next.create()
+    return [Sentence(start: 11, end: 12, text: "缺口发言")]
+  }
+  next.open(try next.repository!.load(id)!)
+  next.resumeRepairs(retryCurrent: true)
+  await next.repairWorker?.value
+  let fixed = try next.repository!.load(id)!
+  precondition(next.document.id != id && next.document.utterances.isEmpty)
+  precondition(fixed.pendingGaps == nil && fixed.utterances.map(\.text) == ["缺口发言"])
+  next.resumeRepairs()
+  await next.repairWorker?.value
+  precondition(calls == 2)
+  var longDoc = VTDocument()
+  longDoc.queueGaps([0..<610], audio: VTAudio(path: "", offset: 0, duration: 610), service: "sample")
+  precondition(longDoc.pendingGaps?.map { $0.end - $0.start } == [300, 300, 10])
+  print("PASS: 断线任务持久化、精确音频切片、离线重试、回收站隔离、跨会回写及幂等")
+}
+
+@MainActor func checkIndependentFinalization() async throws {
+  var reads = 0
+  let w = VTWorkspace(credentialReader: { _ in
+    reads += 1
+    return reads == 2 ? "fixture" : ""
+  })
+  w.create()
+  w.document.utterances = [VTUtterance(id: "one", start: 0, end: 1, text: "虚构测试")]
+  let file = try w.repository!.audioFolder(w.document.id).appendingPathComponent("repair.wav")
+  try writeSyntheticWav(file, seconds: 3)
+  w.document.audio = [VTAudio(path: file.path, offset: 0, duration: 3)]
+  w.document.queueGaps([2..<3], audio: w.document.audio[0], service: w.gapService)
+  w.recordState = "已暂停"
+  w.document.capture = w.recordState
+  w.finalAutomatic = true
+  w.repairingID = "other"
+  w.repairWorker = Task { try? await Task.sleep(nanoseconds: 15_000_000_000) }
+  defer { w.repairWorker?.cancel() }
+  w.stop()
+  try await eventually { reads == 1 && !w.busy }
+  precondition(w.recordState == "已结束" && w.repairingID == "other")
+  w.repairWorker?.cancel()
+  w.repairWorker = nil
+  w.repairingID = nil
+  w.gapRequest = { _, _ in [Sentence(start: 2, end: 3, text: "补回的测试发言")] }
+  w.resumeRepairs()
+  await w.repairWorker?.value
+  try await eventually { reads == 3 && !w.busy }
+  precondition(w.document.utterances.count == 2 && w.document.pendingGaps == nil)
+  print("PASS: 其他会议仍在补转写，本场独立整理，补齐后再次整理。")
+}
+
+@MainActor func checkSplitCoverage() async throws {
+  let w = VTWorkspace(credentialReader: { _ in "fixture" })
+  w.create()
+  let file = try w.repository!.audioFolder(w.document.id).appendingPathComponent("boundary.wav")
+  try writeSyntheticWav(file, seconds: 310)
+  w.document.audio = [VTAudio(path: file.path, offset: 0, duration: 310)]
+  w.document.queueGaps([295..<305], audio: w.document.audio[0], service: w.gapService)
+  precondition(w.save())
+  w.supplementalTranscription { clip, _ in
+    clip.offset == 0 ? [Sentence(start: 295, end: 299, text: "第一段返回文字")] : []
+  }
+  try await eventually { !w.busy }
+  let gaps = try w.repository!.load(w.document.id)?.pendingGaps
+  guard gaps?.count == 1, gaps?.first?.start == 300, gaps?.first?.end == 305 else {
+    throw AppError("五分钟边界之后未返回文字的部分丢失")
+  }
+  print("PASS: 跨五分钟的缺段只核销已返回内容的切片。")
 }

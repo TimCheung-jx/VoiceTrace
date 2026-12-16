@@ -11,7 +11,7 @@ struct VTDraftsView: View {
         Spacer()
         Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
       }
-      Text("识别中断前的临时文字保留在本机，尚未计入正式原文或AI整理。展开片段后查看，关闭此窗口即可继续阅读原文。")
+      Text("这里保留识别中断时的临时文字，以及与已有原文重叠的补转写结果。请核对后再手动修订原文。")
         .font(.callout).foregroundStyle(.secondary)
       ScrollView {
         LazyVStack(alignment: .leading, spacing: 14) {

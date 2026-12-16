@@ -76,7 +76,6 @@ extension VTSpeechSocket {
   func close() { task.cancel(with: .normalClosure, reason: nil) }
 }
 
-// 本地采集与识别连接独立；重连只接续新音频，缺口保留在本地，需会后补转写。
 @MainActor final class VTRecorder {
   enum State: String {
     case idle = "未开始"
@@ -109,11 +108,14 @@ extension VTSpeechSocket {
   private var captureID = ""
   private var afterStop: State?
   private var offset: Double = 0
+  private var coveredThrough: Double = 0
+  private var stoppedAt: Double?
   private var ids = Set<String>()
   private var profile = SpeechProfile()
   private var key = ""
   private var latestPartial = ""
   var retryCount = 0
+  private var waitingForNetwork = false
   // 自适应本底噪声：安静房间用更低阈值，嘈杂环境不因底噪误判为持续说话。
   private var noiseFloor: Float = -1
   private let permission: () async -> Bool
@@ -127,6 +129,8 @@ extension VTSpeechSocket {
   var onSentence: (Sentence, Bool, String) -> Void = { _, _, _ in }
   var onDraft: (VTDraft) -> Void = { _ in }
   var onAudio: (VTAudio) -> Void = { _ in }
+  var onGap: (Double, Double) -> Void = { _, _ in }
+  var onCaptureFailure: (String) -> Void = { _ in }
   var duration: Double { audio?.duration() ?? 0 }
   init(
     permission: @escaping () async -> Bool = { await AVCaptureDevice.requestAccess(for: .audio) },
@@ -159,6 +163,9 @@ extension VTSpeechSocket {
     }
     record("permission_ready")
     self.offset = offset
+    waitingForNetwork = false
+    coveredThrough = offset
+    stoppedAt = nil
     self.profile = profile
     self.key = ""
     retryCount = 0
@@ -202,7 +209,7 @@ extension VTSpeechSocket {
                 self.bufferedStart = nil
                 self.relay.finish()
                 self.record("startup_buffer_full")
-                self.onStatus("本地录音继续，识别正在等待凭据；开头片段可会后补转写")
+                self.onStatus("本地录音继续，识别正在等待凭据；开头片段待补转写")
               } else {
                 self.connectionFailed("识别发送积压", retry: true)
               }
@@ -235,17 +242,13 @@ extension VTSpeechSocket {
         interrupted: {
           Task { @MainActor in
             guard self.captureID == expectedCapture else { return }
-            self.record("capture_failed")
-            try? self.stop(pause: true)
-            self.onStatus("麦克风自动恢复未成功，已暂停并保存；可查看启动诊断后继续")
+            self.pauseAfterFailure("麦克风恢复失败，采集已暂停。请检查输入设备后继续录音。")
           }
         },
         fail: {
           Task { @MainActor in
             guard self.captureID == expectedCapture else { return }
-            self.record("capture_failed")
-            try? self.stop(pause: true)
-            self.onStatus("录音写盘失败，已暂停并保存；请检查磁盘并查看启动诊断")
+            self.pauseAfterFailure("写入录音失败，采集已暂停。请检查磁盘空间并核对录音。")
           }
         })
     } catch {
@@ -263,6 +266,25 @@ extension VTSpeechSocket {
     onState(state)
     self.keyProvider = keyProvider
     loadCredentials()
+  }
+  private func pauseAfterFailure(_ reason: String) {
+    guard state == .recording else { return }
+    record("capture_failed")
+    do {
+      try stop(pause: true)
+      onCaptureFailure(reason)
+    } catch {
+      onCaptureFailure("录音文件未能完成保存。请检查磁盘空间，再尝试恢复中断录音。")
+    }
+  }
+  var unconfirmedTail: Range<Double>? {
+    guard state == .finishing, let end = stoppedAt, end > coveredThrough else { return nil }
+    return coveredThrough..<end
+  }
+  private func reportGap(through end: Double) {
+    guard end > coveredThrough else { return }
+    onGap(coveredThrough, end)
+    coveredThrough = end
   }
   private func loadCredentials() {
     guard let keyProvider = keyProvider else { return }
@@ -282,14 +304,13 @@ extension VTSpeechSocket {
       }
       self.connect()
     }
-    // 钥匙串在等待用户授权时会阻塞读取；给出可操作的提示并允许手动重试。
     credentialsWatchdog = Task {
       try? await Task.sleep(nanoseconds: 6_000_000_000)
       guard !Task.isCancelled, self.captureID == expectedCapture, self.state == .recording,
         self.health.phase == .credentials else { return }
       self.record("credentials_waiting")
       self.publish(
-        .credentials, "仍在等待系统钥匙串授权：请查看屏幕上的钥匙串弹窗，或点「重新连接识别」重试")
+        .credentials, "正在读取钥匙串中的语音密钥，本地录音继续。可点「重新连接识别」重试")
     }
   }
   private func publish(_ phase: VTRecognitionHealth.Phase, _ detail: String) {
@@ -328,6 +349,7 @@ extension VTSpeechSocket {
       var continuation: AsyncStream<Data>.Continuation!
       stream = AsyncStream<Data>(bufferingPolicy: .bufferingOldest(160)) { continuation = $0 }
       relay.install(continuation, token: sessionID)
+      reportGap(through: connectionOffset)
     }
     let expected = sessionID
     ids = []
@@ -442,6 +464,8 @@ extension VTSpeechSocket {
               self.health.lastResult = self.now()
               if final {
                 self.health.lastFinal = self.health.lastResult
+                let recordedEnd = self.stoppedAt ?? (self.offset + self.duration)
+                self.coveredThrough = max(self.coveredThrough, min(sentence.end, recordedEnd))
                 // 完成整句才说明结果流真正恢复；只有中间结果时仍需保留重试预算。
                 self.retryCount = 0
               }
@@ -457,17 +481,14 @@ extension VTSpeechSocket {
               self.record("recognition_finished", code: 0)
               self.connectionFailed("识别服务结束了当前会话，正在重新连接", retry: true)
             } else {
-              self.finishConnection()
+              self.finishConnection(acknowledged: true)
             }
             return
           case "task-failed":
             let code = (header["error_code"] as? NSNumber)?.intValue ?? Int(
               header["error_code"] as? String ?? "") ?? 0
             self.record("recognition_rejected", code: code)
-            let reason = (header["error_message"] as? String ?? "").prefix(120)
-            self.connectionFailed(
-              "服务商拒绝识别任务" + (reason.isEmpty ? "，请检查地域、模型、额度和权限" : "：\(reason)"),
-              retry: false)
+            self.connectionFailed("服务商拒绝识别任务，请检查地域、模型、额度和权限", retry: false)
             return
           default: break
           }
@@ -509,12 +530,17 @@ extension VTSpeechSocket {
       connectionFailed("持续检测到声音，但两分钟没有完成整句", retry: true)
     }
   }
+  func networkRestored() {
+    guard state == .recording, health.phase == .offline, waitingForNetwork else { return }
+    reconnect()
+  }
   func reconnect() {
     guard state == .recording else { return }
     retryTask?.cancel()
     preserveDraft()
     closeSocket()
     retryCount = 0
+    waitingForNetwork = false
     if health.phase == .credentials {
       credentialsTask?.cancel()
       credentialsWatchdog?.cancel()
@@ -546,6 +572,7 @@ extension VTSpeechSocket {
       retryCount = 0
     }
     guard retry, retryCount < 3 else {
+      waitingForNetwork = retry
       record("recognition_offline", code: retryCount)
       publish(.offline, reason + "；本地录音继续，可重连或会后补转写")
       return
@@ -553,7 +580,7 @@ extension VTSpeechSocket {
     retryCount += 1
     let delay: UInt64 = retryCount == 1 ? 1 : retryCount == 2 ? 3 : 8
     record("recognition_retry", code: Int(delay))
-    publish(.retrying, reason + "；\(delay)秒后第\(retryCount)次重连，本地录音继续。中断片段需会后补转写")
+    publish(.retrying, reason + "；\(delay)秒后第\(retryCount)次重连，本地录音继续。中断片段待补转写")
     retryTask = Task {
       try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
       if !Task.isCancelled, self.state == .recording { self.connect() }
@@ -572,9 +599,11 @@ extension VTSpeechSocket {
     afterStop = pause ? .paused : .ended
     onState(state)
     do {
-      if let (url, duration) = try audio?.stop() {
-        onAudio(VTAudio(path: url.path, offset: offset, duration: duration))
+      guard let (url, duration) = try audio?.stop() else {
+        throw AppError("未找到当前录音文件")
       }
+      stoppedAt = offset + duration
+      onAudio(VTAudio(path: url.path, offset: offset, duration: duration))
       audio = nil
       onLevel(0)
       relay.finish()
@@ -589,6 +618,10 @@ extension VTSpeechSocket {
         if !Task.isCancelled, self.sessionID == expected { self.finishConnection() }
       }
     } catch {
+      record("capture_failed")
+      audio = nil
+      captureID = ""
+      onLevel(0)
       state = .paused
       afterStop = nil
       preserveDraft()
@@ -598,7 +631,11 @@ extension VTSpeechSocket {
       throw error
     }
   }
-  private func finishConnection() {
+  private func finishConnection(acknowledged: Bool = false) {
+    if let end = stoppedAt, !acknowledged || !latestPartial.isEmpty
+      || (health.lastFinal == nil && health.lastVoice != nil) {
+      reportGap(through: end)
+    }
     preserveDraft()
     closeSocket()
     if let next = afterStop {
@@ -606,8 +643,8 @@ extension VTSpeechSocket {
       state = next
       key = ""
       captureID = ""
+      publish(.ended, "识别已结束")
       onState(state)
-      publish(.ended, "识别已结束；录音和已返回的文字保存在本机")
     } else if state == .recording {
       publish(.offline, "识别连接已结束，本地录音继续；可点击重新连接")
     }

@@ -253,13 +253,16 @@ struct VTHistoryView: View {
             Text(row.2.created, style: .date)
             Text(row.2.plain(.minutes)).font(.callout).lineLimit(8)
             Button("恢复此版本") {
-              let audio = w.document.audio
-              let cache = w.document.cache
+              guard w.flushNotes() else { return }
+              let current = w.document
               w.document = row.2
-              w.document.audio = audio
-              w.document.cache = cache
+              w.document.audio = current.audio
+              w.document.pendingGaps = current.pendingGaps
+              w.document.trashed = current.trashed
+              w.document.capture = current.capture
+              w.document.cache = current.cache
               w.document.invalidate()
-              if w.save(reason: "恢复历史前版本") { dismiss() }
+              if w.save(reason: "恢复历史前版本") { dismiss() } else { w.document = current }
             }
           }
         }

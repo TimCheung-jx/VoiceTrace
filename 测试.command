@@ -31,7 +31,7 @@ swiftc "${common[@]}" -D PERSONAL_BUILD "${core[@]}" "$testDir/Configurations.sw
 swiftc "${common[@]}" "$testDir/Styles.swift" "$testDir/DesignTests.swift" -framework SwiftUI -framework AppKit -o "$testDir/check-design"
 "$testDir/check-design"
 
-# 当前 0.14.0 工作台；上方继续校验兼容旧资料所需的底层逻辑。
+# 当前 0.14.1 工作台；上方继续校验兼容旧资料所需的底层逻辑。
 ./Next/test.command
 ./Next/test-workspace.command
 ./Next/test-audio.command

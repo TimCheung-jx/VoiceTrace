@@ -26,7 +26,7 @@ echo ""
 echo "2/3 构建个人版..."
 ./Next/build.command personal || fail "构建失败，已停止安装。请把上面的错误发给我。"
 
-appSource="outputs/VoiceTrace-0.14.0-personal/声迹VoiceTrace.app"
+appSource="outputs/VoiceTrace-0.14.1-personal/声迹VoiceTrace.app"
 target="/Applications/声迹VoiceTrace.app"
 [[ -d "$appSource" ]] || fail "没有找到构建产物：$appSource"
 

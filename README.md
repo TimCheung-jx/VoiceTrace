@@ -4,13 +4,13 @@
 
 [English](README.en.md) · [MIT License](LICENSE) · [更新记录](CHANGELOG.md) · [安全与隐私](SECURITY.md)
 
-![声迹VoiceTrace 0.14.0 工作台：虚构会议录音中，居中声纹与实时识别状态](docs/images/workspace.jpg)
+![暂停录音后的工作台，可直接结束或继续录音。示例为虚构会议。](docs/images/workspace-paused.png)
 
 ## 简介
 
 声迹VoiceTrace 使用 SwiftUI、AppKit 与系统音频能力构建。会议资料保存在本机，普通话实时识别与会议整理通过用户配置的云端 API 完成，无需安装本地大模型。
 
-当前版本为 **0.14.0 测试版**，支持 Intel 和 Apple 芯片 Mac。公开源码与清洁版不含作者的 API Key、Workspace ID、私人配置或真实会议资料。截图与测试全部使用虚构内容。
+当前版本为 **0.14.1 测试版**，支持 Intel 和 Apple 芯片 Mac。公开源码与清洁版不含作者的 API Key、Workspace ID、私人配置或真实会议资料。截图与测试全部使用虚构内容。
 
 ## 功能
 
@@ -47,8 +47,8 @@
 输出：
 
 ```text
-outputs/VoiceTrace-0.14.0-clean/声迹VoiceTrace Clean.app
-outputs/VoiceTrace-0.14.0-clean.zip
+outputs/VoiceTrace-0.14.1-clean/声迹VoiceTrace Clean.app
+outputs/VoiceTrace-0.14.1-clean.zip
 ```
 
 解压后将应用放入“应用程序”。当前采用本地临时签名，**尚未进行 Developer ID 公证**，系统可能要求批准启动和麦克风访问；跨版本免钥匙串重复授权没有保证。

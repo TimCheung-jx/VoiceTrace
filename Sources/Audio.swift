@@ -106,12 +106,13 @@ final class PCMStreamConverter {
 }
 
 struct AudioRecoveryBudget {
-  private var attempts: [TimeInterval] = []
-  mutating func allow(at now: TimeInterval) -> Bool {
-    attempts = attempts.filter { now - $0 < 10 }
-    guard attempts.count < 3 else { return false }
-    attempts.append(now)
-    return true
+  private static let delays: [TimeInterval] = [0.25, 0.5, 1, 2, 4, 8, 10, 12]
+  private var attempts = 0
+  var recovering: Bool { attempts > 0 }
+  mutating func nextDelay() -> TimeInterval? {
+    guard attempts < Self.delays.count else { return nil }
+    defer { attempts += 1 }
+    return Self.delays[attempts]
   }
   static func needsRecovery(engineRunning: Bool, actual: String, expected: String) -> Bool {
     !engineRunning || actual != expected
@@ -155,6 +156,7 @@ final class AudioCapture {
       self.fail = fail
       generation = UUID()
       recoveryBudget = AudioRecoveryBudget()
+      recovery = nil
       let url = directory.appendingPathComponent("audio-\(UUID().uuidString).pcm")
       guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
         throw AppError("无法创建录音文件")
@@ -277,21 +279,20 @@ final class AudioCapture {
       onEvent?("configuration_stable", 0)
       return
     }
-    recovery?.cancel()
+    guard recovery == nil else { return }
     inputWatch?.cancel()
+    guard let delay = recoveryBudget.nextDelay() else {
+      onEvent?("engine_recovery_exhausted", 0)
+      interrupted()
+      return
+    }
+    onEvent?("engine_recovering", 0)
     let token = generation
     let work = DispatchWorkItem { [weak self] in
       guard let self = self, self.running, self.generation == token else { return }
-      let now = ProcessInfo.processInfo.systemUptime
-      guard self.recoveryBudget.allow(at: now) else {
-        self.onEvent?("engine_recovery_exhausted", 0)
-        self.interrupted()
-        return
-      }
-      self.onEvent?("engine_recovering", 0)
+      self.recovery = nil
       do {
         try self.configure()
-        self.onEvent?("engine_recovered", 0)
         self.scheduleInputWatch()
       } catch {
         self.onEvent?("engine_recovery_failed", (error as NSError).code)
@@ -299,7 +300,7 @@ final class AudioCapture {
       }
     }
     recovery = work
-    control.asyncAfter(deadline: .now() + 0.25, execute: work)
+    control.asyncAfter(deadline: .now() + delay, execute: work)
   }
   private func scheduleInputWatch() {
     inputWatch?.cancel()
@@ -312,11 +313,15 @@ final class AudioCapture {
         self.onEvent?("no_audio_buffers", 0)
         self.scheduleRecovery(force: true)
       } else {
+        if self.recoveryBudget.recovering {
+          self.recoveryBudget = AudioRecoveryBudget()
+          self.onEvent?("engine_recovered", 0)
+        }
         self.scheduleInputWatch()
       }
     }
     inputWatch = work
-    control.asyncAfter(deadline: .now() + 2, execute: work)
+    control.asyncAfter(deadline: .now() + 5, execute: work)
   }
   func duration() -> Double { queue.sync { Double(bytes) / 32000 } }
   func stop() throws -> (URL, Double)? {
@@ -336,25 +341,40 @@ final class AudioCapture {
         tapped = false
       }
       return try queue.sync {
-        try file?.close()
+        guard let handle = file, let pcm = pcmURL else { throw AppError("本段录音文件不可用") }
         file = nil
-        guard let pcm = pcmURL else { return nil }
-        let wav = pcm.deletingPathExtension().appendingPathExtension("wav")
-        guard
-          FileManager.default.createFile(atPath: wav.path, contents: Wire.wavHeader(bytes: bytes))
-        else { throw AppError("无法保存录音文件头") }
-        let output = try FileHandle(forWritingTo: wav)
-        try output.seekToEnd()
-        let input = try FileHandle(forReadingFrom: pcm)
-        defer {
-          try? input.close()
-          try? output.close()
-        }
-        while let data = try input.read(upToCount: 1024 * 1024), !data.isEmpty {
-          try output.write(contentsOf: data)
-        }
+        try handle.synchronize()
+        try handle.close()
+        let wav = try Self.finalize(pcm: pcm, bytes: bytes)
         return (wav, Double(bytes) / 32000)
       }
+    }
+  }
+
+  static func finalize(pcm: URL, bytes: UInt32) throws -> URL {
+    let input = try FileHandle(forReadingFrom: pcm)
+    defer { try? input.close() }
+    guard bytes > 0, bytes.isMultiple(of: 2), try input.seekToEnd() == UInt64(bytes) else {
+      throw AppError("录音为空或长度异常，请检查麦克风和磁盘")
+    }
+    try input.seek(toOffset: 0)
+    let wav = pcm.deletingPathExtension().appendingPathExtension("wav")
+    try Wire.wavHeader(bytes: bytes).write(to: wav, options: .withoutOverwriting)
+    let output = try FileHandle(forWritingTo: wav)
+    do {
+      try output.seekToEnd()
+      while let data = try input.read(upToCount: 1024 * 1024), !data.isEmpty {
+        try output.write(contentsOf: data)
+      }
+      try output.synchronize()
+      guard try output.seekToEnd() == UInt64(bytes) + 44 else {
+        throw AppError("录音保存不完整，原始文件已保留")
+      }
+      try output.close()
+      return wav
+    } catch {
+      try? output.close()
+      throw error
     }
   }
 }

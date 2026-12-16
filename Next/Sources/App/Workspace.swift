@@ -28,6 +28,8 @@ import SwiftUI
   @Published var level: Float = 0
   @Published var recognition = VTRecognitionHealth()
   @Published var saved = true
+  @Published private var noteSaveTask: Task<Void, Never>?
+  var notesPending: Bool { noteSaveTask != nil }
   @Published var settings: SettingsFile
   @Published var automatic = true
   @Published var finalAutomatic = true
@@ -41,6 +43,14 @@ import SwiftUI
   let recorder: VTRecorder
   let credentialReader: (String) async -> String
   private var loop: Task<Void, Never>?
+  private var captureGaps: [Range<Double>] = []
+  private var capturedFile: VTAudio?
+  @Published var repairingID: String?
+  var repairWorker: Task<Void, Never>?
+  var manualRepairID: String?
+  var networkAvailable: Bool?
+  private var recoveryMonitor: VTNetworkRecovery?
+  var gapRequest: ((Recording, Double) async throws -> [Sentence])?
   /// 测试可替换的等待实现；生产环境按 2/5 秒退避。
   var retryPause: (UInt64) async -> Void = { ns in try? await Task.sleep(nanoseconds: ns) }
   private var generation: Task<Void, Never>?
@@ -50,6 +60,8 @@ import SwiftUI
   private var player: AVAudioPlayer?
   private let diagnosticQueue = DispatchQueue(label: "org.voicetrace.diagnostics", qos: .utility)
   private var selectionEpoch = 0
+  private var finalBeforeRepair: String?
+  private var finalTask: Task<Void, Never>?
   var lastGenerated = ""
   var history: [(String, String, VTDocument)] = []
   var locked: Bool {
@@ -68,13 +80,34 @@ import SwiftUI
   }
   init(
     recorder suppliedRecorder: VTRecorder? = nil,
-    credentialReader: ((String) async -> String)? = nil
+    credentialReader: ((String) async -> String)? = nil,
+    credentialTimeout: UInt64 = 12_000_000_000
   ) {
     self.recorder = suppliedRecorder ?? VTRecorder()
-    self.credentialReader =
-      credentialReader ?? { account in
-        await Task.detached(priority: .userInitiated) { Vault.read(account) }.value
+    let read = credentialReader ?? { account in
+      await Task.detached(priority: .userInitiated) { Vault.read(account) }.value
+    }
+    self.credentialReader = { account in
+      guard !Task.isCancelled else { return "" }
+      // Cancelling a Swift task cannot interrupt SecItemCopyMatching. Stop waiting even if it hangs.
+      let result = AsyncStream<String> { continuation in
+        let lookup = Task {
+          let value = await read(account)
+          continuation.yield(value)
+          continuation.finish()
+        }
+        let deadline = Task {
+          do { try await Task.sleep(nanoseconds: credentialTimeout) } catch { return }
+          continuation.finish()
+        }
+        continuation.onTermination = { _ in
+          lookup.cancel()
+          deadline.cancel()
+        }
       }
+      var iterator = result.makeAsyncIterator()
+      return await iterator.next() ?? ""
+    }
 
     let env = ProcessInfo.processInfo.environment
     root = Self.dataRoot
@@ -142,13 +175,37 @@ import SwiftUI
       document = first
       recordState = first.capture
     }
+    recorder.onGap = { [weak self] start, end in
+      if end > start { self?.captureGaps.append(start..<end) }
+    }
+    recorder.onCaptureFailure = { [weak self] message in self?.issue = message }
     recorder.onState = { [weak self] state in
       guard let self = self else { return }
       self.recordState = state.rawValue
       self.recording = state == .recording
       self.document.capture = state.rawValue
-      if state != .starting { self.save() }
-      if state == .paused || state == .ended { self.persistStartupTrace(self.recorder.trace) }
+      if state == .starting {
+        self.cancelFinalAnalysis()
+        self.capturedFile = nil
+        self.captureGaps = []
+        return
+      }
+      if state == .paused || state == .ended {
+        self.loop?.cancel()
+        self.persistStartupTrace(self.recorder.trace)
+        if let file = self.capturedFile {
+          self.document.pendingGaps?.removeAll { $0.audioID == file.id }
+          self.document.queueGaps(self.captureGaps, audio: file, service: self.gapService)
+          self.capturedFile = nil
+          self.captureGaps = []
+          if self.save() {
+            self.status = state == .paused ? "已暂停并保存录音" : "录音已保存"
+            self.resumeRepairs()
+          }
+          return
+        }
+      }
+      self.save()
     }
     recorder.onTrace = { [weak self] trace in
       self?.startupTrace = trace
@@ -167,8 +224,13 @@ import SwiftUI
     }
     recorder.onLevel = { [weak self] value in self?.level = value }
     recorder.onAudio = { [weak self] audio in
-      self?.document.audio.append(audio)
-      self?.save()
+      guard let self else { return }
+      self.capturedFile = audio
+      self.document.audio.append(audio)
+      var provisional = self.captureGaps
+      if let tail = self.recorder.unconfirmedTail { provisional.append(tail) }
+      self.document.queueGaps(provisional, audio: audio, service: self.gapService)
+      self.save()
     }
     recorder.onSentence = { [weak self] sentence, final, segment in
       guard let self = self else { return }
@@ -190,6 +252,10 @@ import SwiftUI
         self.partial = sentence.text
       }
     }
+    if env["VTNEXT_QA"] != "1" {
+      recoveryMonitor = VTNetworkRecovery { [weak self] in self?.networkChanged($0) }
+    }
+    resumeRepairs()
   }
   func renameSpeaker(_ id: String, name: String) -> Bool {
     guard !locked, saved else { return false }
@@ -208,7 +274,7 @@ import SwiftUI
     return false
   }
   func recoverRecordings() {
-    guard !locked, let repository = repository else { return }
+    guard !locked, flushNotes(), let repository = repository else { return }
     do {
       let items = try VTRecovery.scan(repository: repository)
       var count = 0
@@ -234,7 +300,26 @@ import SwiftUI
     document.title == "未命名会议" && document.utterances.isEmpty && document.audio.isEmpty
       && document.notes.isEmpty && !documents.contains { $0.id == document.id }
   }
+  func editNotes(_ text: String, for id: String) {
+    guard document.id == id, !document.trashed, document.notes != text else { return }
+    document.notes = text
+    noteSaveTask?.cancel()
+    noteSaveTask = Task { [weak self] in
+      do { try await Task.sleep(nanoseconds: 750_000_000) } catch { return }
+      guard !Task.isCancelled, self?.document.id == id else { return }
+      self?.save()
+    }
+  }
+
+  @discardableResult func flushNotes() -> Bool {
+    notesPending ? save() : saved
+  }
+
   @discardableResult func save(reason: String? = nil) -> Bool {
+    if let task = noteSaveTask {
+      noteSaveTask = nil
+      task.cancel()
+    }
     if isEmptyPlaceholder { return true }
     guard let repository = repository else {
       saved = false
@@ -252,8 +337,8 @@ import SwiftUI
       return false
     }
   }
-  func create() {
-    guard !locked, saved else { return }
+  @discardableResult func create() -> Bool {
+    guard !locked, flushNotes() else { return false }
     resetTransient()
     document = VTDocument()
     let f = DateFormatter()
@@ -264,23 +349,29 @@ import SwiftUI
     selectedNode = nil
     recordState = "未开始"
     selectionEpoch += 1
-    save()
+    return save()
   }
   func open(_ item: VTDocument) {
-    guard !locked, saved else { return }
+    guard !locked, flushNotes() else { return }
     resetTransient()
-    document = item
+    if item.id != document.id { document = item }
     page = "总览"
     selectedNode = nil
     filterSpeaker = nil
     onlyDisputes = false
     sourceIDs = []
-    recordState = item.capture
+    recordState = document.capture
     selectionEpoch += 1
     answer = ""
     lastGenerated = ""
   }
+  private func cancelFinalAnalysis() {
+    finalTask?.cancel()
+    finalTask = nil
+    finalBeforeRepair = nil
+  }
   private func resetTransient() {
+    cancelFinalAnalysis()
     cancelQuestion()
     player?.stop()
     partial = ""
@@ -347,7 +438,7 @@ import SwiftUI
     if !save() { document = old }
   }
   func moveToTrash(_ ids: Set<String>, restore: Bool = false) {
-    guard !locked, saved else { return }
+    guard !locked, flushNotes() else { return }
     do {
       for item in documents where ids.contains(item.id) {
         var next = item
@@ -359,10 +450,10 @@ import SwiftUI
     } catch { issue = "部分会议未能保存，请检查列表后重试" }
   }
   func start() async {
-    guard !locked, saved, repository != nil else { return }
+    guard !locked, saved, !document.trashed, repository != nil else { return }
     if isEmptyPlaceholder {
       let writingNotes = page == "笔记"
-      create()
+      guard create() else { return }
       if writingNotes { page = "笔记" }
     }
     preparing = true
@@ -391,20 +482,55 @@ import SwiftUI
     } catch { issue = error.localizedDescription }
   }
   func stop(pause: Bool = false) {
-    do {
-      try recorder.stop(pause: pause)
-      loop?.cancel()
-      status = pause ? "已暂停并保存录音" : "录音已保存；正在等待最后文字"
-      if !pause && finalAutomatic {
-        let id = document.id
-        Task {
-          while self.busy || self.recordState == "正在收尾" {
-            try? await Task.sleep(nanoseconds: 300_000_000)
-          }
-          if !self.recording, self.document.id == id { self.generate() }
-        }
+    if !pause && recordState == "已暂停" {
+      guard !document.trashed, saved else { return }
+      recordState = "已结束"
+      document.capture = recordState
+      guard save() else { return }
+      status = "会议已结束"
+    } else {
+      guard recording else { return }
+      do {
+        try recorder.stop(pause: pause)
+        loop?.cancel()
+        if recordState == "正在收尾" { status = "正在收尾，等待最后文字…" }
+      } catch {
+        issue = "录音保存失败，请保留应用并检查磁盘空间"
+        return
       }
-    } catch { issue = "录音保存失败，请保留应用并检查磁盘空间" }
+    }
+    if !pause && finalAutomatic { scheduleFinalAnalysis() }
+  }
+
+  private var hasQueuedRepairs: Bool {
+    document.pendingGaps?.contains { $0.service == gapService && $0.retry == nil } == true
+  }
+
+  func repairProgressed() {
+    guard let earlier = finalBeforeRepair, !hasQueuedRepairs, recordState == "已结束",
+          finalAutomatic, document.revision != earlier else { return }
+    finalBeforeRepair = nil
+    scheduleFinalAnalysis()
+  }
+
+  private func scheduleFinalAnalysis() {
+    finalTask?.cancel()
+    let id = document.id
+    let epoch = selectionEpoch
+    finalTask = Task {
+      while !Task.isCancelled && self.document.id == id && self.selectionEpoch == epoch && !self.recording {
+        let waitingHere = self.repairWorker != nil &&
+          (self.repairingID == id || self.repairingID == nil) && self.hasQueuedRepairs
+        if !self.busy && !waitingHere && self.recordState == "已结束" {
+          guard self.saved, !self.document.trashed, self.finalAutomatic else { return }
+          self.finalBeforeRepair = self.document.pendingGaps?.isEmpty == false ? self.document.revision : nil
+          self.generate()
+          return
+        }
+        guard self.recordState == "正在收尾" || self.recordState == "已结束" else { return }
+        try? await Task.sleep(nanoseconds: 300_000_000)
+      }
+    }
   }
   func generate(sections: Set<VTSection> = Set(VTSection.allCases)) {
     guard !busy, !document.utterances.isEmpty, saved else { return }
@@ -567,18 +693,26 @@ import SwiftUI
     _ chunk: VTDocument, sections: Set<VTSection>, model: String, depth: Int,
     call: @escaping (VTDocument) async throws -> String
   ) async throws -> VTAnalysis {
+    let fragment: String
+    if chunk.utterances.count == 1, let row = chunk.utterances.first,
+      let original = document.utterances.first(where: { $0.id == row.id }), original.text != row.text
+    {
+      fragment = vtID(row.text)
+    } else {
+      fragment = ""
+    }
     do {
       let parsed: VTAnalysis
       do {
         let raw = try await callWithRetry(chunk, call: call)
         try Task.checkCancellation()
-        parsed = try VTAnalyzer.ingest(raw, document: chunk, model: model)
+        parsed = try VTAnalyzer.ingest(raw, document: chunk, model: model, fragment: fragment)
       } catch VTError.invalidOutput {
         try Task.checkCancellation()
         status = "整理结果为空或格式不完整，正在重试…"
         let retry = try await callWithRetry(chunk, call: call)
         try Task.checkCancellation()
-        return try VTAnalyzer.ingest(retry, document: chunk, model: model)
+        return try VTAnalyzer.ingest(retry, document: chunk, model: model, fragment: fragment)
       }
       let failed = Set(sections.filter { parsed.states[$0.rawValue]?.phase == .failed })
       guard !failed.isEmpty else { return parsed }
@@ -587,7 +721,7 @@ import SwiftUI
         let retry = try await callWithRetry(chunk, call: call)
         try Task.checkCancellation()
         return try VTAnalyzer.ingest(
-          retry, document: chunk, previous: parsed, model: model, sections: failed)
+          retry, document: chunk, previous: parsed, model: model, sections: failed, fragment: fragment)
       } catch {
         try Task.checkCancellation()
         // 重试失败也保留首轮通过校验的纪要、观点图等成果。
@@ -595,13 +729,9 @@ import SwiftUI
         return parsed
       }
     } catch VTError.truncated {
-      guard depth < 2, chunk.utterances.count > 1 else { throw VTError.truncated }
-      let middle = chunk.utterances.count / 2
-      var left = chunk
-      left.utterances = Array(chunk.utterances.prefix(middle))
-      var right = chunk
-      right.utterances = Array(chunk.utterances.suffix(from: middle))
-      status = "输出被截断，正在拆分片段重试…"
+      guard depth < 4 else { throw VTError.truncated }
+      let (left, right) = try VTAnalyzer.bisect(chunk)
+      status = "片段超过模型容量，正在拆分重试…"
       let first = try await analyzeChunk(
         left, sections: sections, model: model, depth: depth + 1, call: call)
       try Task.checkCancellation()
@@ -611,11 +741,12 @@ import SwiftUI
     }
   }
   func cancel() {
+    cancelFinalAnalysis()
     generation?.cancel()
     status = "正在取消整理…"
   }
   func validateWithCloud() {
-    guard !locked, saved else { return }
+    guard !locked, flushNotes() else { return }
     resetTransient()
     document = VTFixture.source()
     document.title = "云端链路验收 · 虚构资料"
@@ -625,7 +756,7 @@ import SwiftUI
     if save() { generate() }
   }
   func loadFixture(_ response: URL) {
-    guard !locked else { return }
+    guard !locked, flushNotes() else { return }
     resetTransient()
     document = VTFixture.source()
     selectedNode = nil
@@ -655,7 +786,9 @@ import SwiftUI
     try Task.checkCancellation()
     guard !locked else { throw AppError("请先结束录音和整理再切换服务") }
     let data = try JSONEncoder().encode(updated)
-    try updated.saveKeys(speechKey: speechKey, textKey: textKey, write: Vault.save)
+    try await Task.detached(priority: .userInitiated) {
+      try updated.saveKeys(speechKey: speechKey, textKey: textKey, write: Vault.save)
+    }.value
     let defaults = UserDefaults.standard
     defaults.set(data, forKey: "profiles")
     defaults.set(jsonMode, forKey: "jsonMode")
@@ -666,9 +799,10 @@ import SwiftUI
     self.automatic = automatic
     self.finalAutomatic = finalAutomatic
     status = "服务配置已保存，密钥保存在钥匙串"
+    resumeRepairs()
   }
   func importLegacy(_ folder: URL) {
-    guard !locked, let repository = repository else { return }
+    guard !locked, flushNotes(), let repository = repository else { return }
     var imported = 0
     do {
       let dirs = try FileManager.default.contentsOfDirectory(
@@ -731,67 +865,65 @@ import SwiftUI
     }
   }
   func supplementalTranscription(call: ((Recording, String) async throws -> [Sentence])? = nil) {
-    guard !locked, !document.audio.isEmpty, saved else { return }
+    guard !locked, !document.trashed, !document.audio.isEmpty, saved,
+          repairingID != document.id else { return }
     let cloud = Cloud(config: settings.services)
+    manualRepairID = document.id
     busy = true
     generation = Task {
-      await self.transcribe(call ?? { try await cloud.diarize($0, key: $1) })
-    }
-  }
-  private func transcribe(_ request: (Recording, String) async throws -> [Sentence]) async {
-    defer { busy = false }
-    status = "正在读取语音服务凭据…"
-    do {
-      let key = await credentialReader(settings.activeSpeech.keyAccount)
-      try Task.checkCancellation()
-      guard !key.isEmpty else {
-        status = "未能读取语音密钥，请检查设置和钥匙串权限"
-        showSettings = true
-        return
-      }
-      status = "正在会后补转写…"
-      var rows: [VTUtterance] = []
-      var identities = VTDocument()
-      for (index, audio) in document.audio.enumerated() {
-        let result = try await request(
-          Recording(path: audio.path, offset: audio.offset, duration: audio.duration), key)
+      defer { self.busy = false; self.manualRepairID = nil }
+      do {
+        let key = await self.credentialReader(cloud.config.speech.keyAccount)
         try Task.checkCancellation()
-        let sentences = result.filter {
-          !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard !key.isEmpty else { throw AppError("未能读取语音密钥，请检查设置和钥匙串权限") }
+        var batches: [(audioID: String, span: Range<Double>, rows: [Sentence])] = []
+        for (index, audio) in self.document.audio.enumerated() {
+          var start = audio.offset
+          let end = audio.offset + audio.duration
+          while start < end {
+            try Task.checkCancellation()
+            let stop = min(start + 300, end)
+            let clip = try self.checkedClip(audio, meeting: self.document.id, start: start, end: stop)
+            self.status = "正在补转写 " + vtTime(start) + " 至 " + vtTime(stop)
+            let rows: [Sentence]
+            if let call { rows = try await call(clip, key) }
+            else {
+              rows = try await cloud.diarize(clip, key: key, sliceFrom: audio.offset)
+            }
+            try Task.checkCancellation()
+            let valid = rows.filter {
+              !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+              $0.start >= start && $0.end >= $0.start && $0.end <= stop + 0.5
+            }
+            if valid.isEmpty && self.document.utterances.contains(where: {
+              $0.start >= start && $0.start < stop
+            }) {
+              throw AppError("第\(index + 1)段录音未返回文字，原逐字稿已保留")
+            }
+            if !valid.isEmpty { batches.append((audio.id, start..<stop, valid)) }
+            start = stop
+          }
         }
-        if sentences.isEmpty && document.utterances.contains(where: {
-          $0.start >= audio.offset && $0.start < audio.offset + audio.duration
-        }) {
-          throw AppError("第\(index + 1)段录音未返回文字，原逐字稿已保留")
+        guard !batches.isEmpty else { throw AppError("补转写未返回文字，原逐字稿和未定稿已保留") }
+        let original = self.document
+        for batch in batches {
+          self.document.mergeSpeech(batch.rows, track: batch.audioID + "|" + String(batch.span.lowerBound))
+          self.document.consumeGaps(audioID: batch.audioID, span: batch.span, rows: batch.rows)
         }
-        for row in sentences {
-          let sid =
-            row.speaker.contains("区分")
-            ? nil : identities.registerVoice(track: "file-" + String(index) + "|" + row.speaker)
-          rows.append(
-            VTUtterance(
-              id: UUID().uuidString, start: row.start, end: row.end, speakerID: sid, text: row.text)
-          )
+        guard self.save(reason: "会后补转写前版本") else {
+          self.document = original
+          self.status = "补转写未保存，原逐字稿已保留"
+          return
         }
+        self.filterSpeaker = nil
+        self.status = "已补充原文，重叠内容可在未定稿核对"
+        self.repairProgressed()
+      } catch where Task.isCancelled {
+        self.status = "已取消补转写，原逐字稿已保留"
+      } catch {
+        self.status = "补转写未完成"
+        self.issue = (error as? AppError)?.message ?? "补转写失败，旧逐字稿完整保留"
       }
-      guard !rows.isEmpty else { throw AppError("补转写未返回文字，原逐字稿和未定稿已保留") }
-      let original = document
-      document.utterances = rows
-      document.unfinished = nil
-      document.speakers = identities.speakers
-      document.invalidate()
-      guard save(reason: "会后补转写前版本") else {
-        document = original
-        status = "补转写未保存，原逐字稿已保留"
-        return
-      }
-      filterSpeaker = nil
-      status = "补转写已保存，可点击整理会议生成纪要和观点图。跨段身份请人工核对"
-    } catch where Task.isCancelled {
-      status = "已取消补转写，原逐字稿已保留"
-    } catch {
-      status = "补转写未完成"
-      issue = (error as? AppError)?.message ?? "补转写失败，旧逐字稿完整保留"
     }
   }
   private func persistStartupTrace(_ trace: VTStartupTrace) {
